@@ -73,6 +73,22 @@ class PE:
     def i32(self, rva):
         return struct.unpack_from("<i", self.d, self.off(rva))[0]
 
+    def reloc_targets(self):
+        """RVAs a las que apuntan las reubicaciones DIR64 (punteros absolutos en la imagen)."""
+        if ".reloc" not in self.secs: return []
+        va, vs, ro, rs = self.secs[".reloc"]
+        out = []; p = ro; end = ro + vs
+        while p + 8 <= end:
+            page, size = struct.unpack_from("<II", self.d, p)
+            if size < 8: break
+            for j in range((size - 8) // 2):
+                e = struct.unpack_from("<H", self.d, p + 8 + 2 * j)[0]
+                if e >> 12 == 10:
+                    o = self.off(page + (e & 0xFFF))
+                    if o is not None: out.append(struct.unpack_from("<Q", self.d, o)[0] - IMGBASE)
+            p += size
+        return out
+
     def pdata(self):
         va, vs, ro, rs = self.secs[".pdata"]
         out = []
@@ -363,7 +379,7 @@ class Fn:
 
     def jt(self, a):
         rva = a - IMGBASE
-        if self.b <= rva < self.e:
+        if self.b <= rva < self.e and a in self.next_addr:
             self.labels.add(a)
             return "goto L_%X;" % a
         fn = "f_%X" % rva
@@ -397,6 +413,9 @@ class Fn:
             t = base + struct.unpack_from("<i", self.pe.d, off)[0]
             if not (self.b <= t - IMGBASE < self.e):
                 if n: return None
+                break
+            if t not in self.next_addr:      # no es inicio de instruccion: la tabla ya termino (o entrada basura)
+                if n: continue
                 break
             targets.append(t)
         if not targets: return None
@@ -863,13 +882,55 @@ def load_dis(path, wanted):
     return by
 
 
+def find_extra(pe, dis):
+    """Funciones sin .pdata (hojas, stubs de CoreRT): destinos de call/jmp directos fuera de toda funcion conocida.
+    Cada una termina donde empieza la siguiente funcion (de .pdata o extra)."""
+    import bisect
+    fs = sorted(pe.pdata()); starts = [b for b, e in fs]
+    tv = pe.secs[".text"][0]; te = tv + pe.secs[".text"][1]
+    if ".managed" in pe.secs: te = max(te, pe.secs[".managed"][0] + pe.secs[".managed"][1])
+    rx = re.compile(r"^\s+[0-9a-f]+:\s+(?:call|jmp|j[a-z]+)\s+0x(1[0-9a-f]{8})\b")
+    cand = set()
+    with open(dis) as f:
+        for line in f:
+            m = rx.match(line)
+            if m:
+                r = int(m.group(1), 16) - IMGBASE
+                if not (tv <= r < te): continue
+                j = bisect.bisect_right(starts, r) - 1
+                if j >= 0 and fs[j][0] <= r < fs[j][1]: continue
+                cand.add(r)
+    for r in pe.reloc_targets():          # punteros en datos (vtables, delegados) que apuntan a codigo
+        if tv <= r < te:
+            j = bisect.bisect_right(starts, r) - 1
+            if not (j >= 0 and fs[j][0] <= r < fs[j][1]): cand.add(r)
+    allst = sorted(set(starts) | cand)
+    out = []
+    for r in sorted(cand):
+        k = bisect.bisect_right(allst, r)
+        out.append((r, allst[k] if k < len(allst) else te))
+    return out
+
+
+def all_funcs(pe, dis):
+    ext = dis + ".extra"
+    if not os.path.exists(ext):
+        with open(ext + ".tmp", "w") as f:
+            for b, e in find_extra(pe, dis): f.write("%X %X\n" % (b, e))
+        os.replace(ext + ".tmp", ext)
+    extra = [tuple(int(x, 16) for x in l.split()) for l in open(ext) if l.strip()]
+    return sorted(set(pe.pdata()) | set(extra)), len(extra)
+
+
 def main():
+    if sys.argv[1] == "--extra":
+        pe = PE(sys.argv[2]); fs, n = all_funcs(pe, sys.argv[3]); print("funciones extra sin .pdata:", n); return
     exe, dis, outd = sys.argv[1], sys.argv[2], sys.argv[3]
     sel = sys.argv[4] if len(sys.argv) > 4 else "0.1"
     frac = float(sel) if not sel.startswith("rva:") else 0.0
     maxc = int(sys.argv[5]) if len(sys.argv) > 5 else 1 << 20
     pe = PE(exe)
-    funcs = pe.pdata()
+    funcs, _ = all_funcs(pe, dis)
     mva, msz = pe.secs[".managed"][0:2] if ".managed" in pe.secs else (0, 0)
     fnset = set(b for b, e in funcs)
     if sel.startswith("rva:"):

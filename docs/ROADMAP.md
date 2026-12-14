@@ -11,8 +11,8 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 ## Fases
 | # | Fase | Estado | Cómo se sabe que está hecha |
 |---|---|---|---|
-| 1 | **Traductor más barato** (caché en llamadas indirectas ✅, registros vivos ✅, float alineado ✅; queda: XMM sin copiar a la pila, punteros de 32 bits) | 🔶 en curso (×0,99–1,80) | Banco en la Vita: traducido ≤ 1,5× nativo en los 3 núcleos |
-| 2 | Traducir `Carrion.exe` entero y compilarlo para la Vita (`tools/traducir_todo.sh`, `tools/compilar_todo.ps1`) | 🔶 traducido; compilando | 0 instrucciones sin traducir en lo alcanzable; tamaño ARM < 60 MiB |
+| 1 | **Traductor más barato** (caché de despacho ✅, registros vivos ✅, float alineado ✅, XMM escalar ✅; queda: coste de cada llamada) | 🔶 ×0,99–1,89 (llamadas con float ×2,99) | Banco en la Vita: traducido ≤ 1,5× nativo en los 3 núcleos |
+| 2 | Traducir `Carrion.exe` entero y compilarlo para la Vita (`tools/traducir_todo.sh`, `tools/compilar_todo.ps1`) | ✅ 🖥️ 14-12: 107 388 funciones, **311/311 archivos compilan, 58,4 MiB ARM**, 0 llamadas sin definir (sin ejecutar aún) | 0 instrucciones sin traducir en lo alcanzable; tamaño ARM < 60 MiB |
 | 3 | **Arnés de PC**: el C traducido, compilado para x64 con toda la memoria por debajo de 4 GB, ejecutado con las DLL reales (SDL2, OpenGL, FMOD, Lua) | ⬜ | Llega al menú y carga un nivel en el PC |
 | 4 | Capa Win32 mínima para el runtime de .NET (memoria, hilos, TLS, eventos, GC con suspensión cooperativa) | ⬜ | Igual que 3, sin `kernel32` real |
 | 5 | Vita: vitaGL (GLSL de MojoShader con su traductor), SDL2/mandos, Lua 5.4 nativo, FMOD | ⬜ | Menú y un nivel en la Vita ✅ |
@@ -44,6 +44,10 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 
 | 14-12 | **Traducción completa** (8 procesos, 30 s): 86 807 funciones, 3,86 M instrucciones, 301 archivos C (324 MB). Añadidas `cpuid` (CPU emulada: solo SSE2), `bsr/bsf/bts/btr/btc`, `pushf`, `pause/prefetch`, `ldmxcsr` y ~45 operaciones SSE empaquetadas | `.managed` (juego): **0 sin traducir**. Runtime/CRT: 899, casi todas AVX/FMA (rutas que la CPUID emulada nunca activa), más `rcr`, `int`, `cvttpd2dq` |
 
-**Pendiente detectado:** 385 instrucciones `lock` (atómicas): hoy se traducen sin atomicidad. Con varios hilos en varios núcleos deben usar `__atomic_*` (fase 4).
+| 14-12 | Primera compilación ARM completa: 299 de 302 archivos, 57,1 MiB, 38 min. Fallaban 3 tablas de `switch` con entradas basura (destinos en mitad de una instrucción): ahora solo cuentan los destinos que empiezan instrucción | 🖥️ |
+| 14-12 | **20 581 funciones sin `.pdata`** (hojas y stubs de CoreRT que comprueban constructores estáticos) no se traducían: el enlace habría dejado 17 476 llamadas sin destino. Ahora se detectan como destinos de `call`/`jmp` directos y de punteros reubicados (vtables, delegados) | 🖥️ 107 388 funciones; **0 llamadas sin definir** |
+| 14-12 | Instrucciones `lock` y `xchg` con memoria: cerrojo por dirección (64 spinlocks), mismos flags que la instrucción normal | 🖥️ banco idéntico |
+
+**Atómicas:** las 385 instrucciones `lock` ya pasan por un cerrojo por dirección (ver arriba). Falta comprobarlo con varios hilos reales (fase 4).
 
 **Lo que más cuesta ahora: cada llamada entre funciones** (dirección de retorno en la pila del invitado, `g_cs` y `g_x` por memoria, despacho). Mejora pendiente: pasar xmm0-3 como parámetros C y no guardar `g_cs` en las funciones hoja. Se aplica retraduciendo; no bloquea las fases 2-3.

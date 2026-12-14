@@ -3,10 +3,11 @@
 set -eu
 N="${1:-8}"; T=/mnt/d/Proyectos/CarrionVita/tools
 cd ~/carr; rm -rf full; mkdir -p full
+rm -f dis_all.txt.extra; python3 -I $T/x64c.py --extra carrion.exe dis_all.txt
 BOUNDS=$(python3 -I - "$N" <<'PY'
 import sys; sys.path.insert(0, "/mnt/d/Proyectos/CarrionVita/tools")
 import x64c
-n = int(sys.argv[1]); f = sorted(b for b, e in x64c.PE("carrion.exe").pdata())
+n = int(sys.argv[1]); f = sorted(b for b, e in x64c.all_funcs(x64c.PE("carrion.exe"), "dis_all.txt")[0])
 k = len(f) // n
 print(" ".join("%X-%X" % (f[i * k], f[(i + 1) * k] if i < n - 1 else 0xFFFFFFFF) for i in range(n)))
 PY
