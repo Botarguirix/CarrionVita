@@ -5,11 +5,16 @@
 #include <string.h>
 #include "x64rt.h"
 
-uint32_t g_img, g_teb;
-uint64_t g_cs[8];
-X128 g_x[4];
+GADDR g_img;
+uint32_t g_img_size;
+X64_TLS GADDR g_teb;
+X64_TLS uint64_t g_cs[8];
+X64_TLS X128 g_x[4];
+X64_TLS uint64_t g_ain[3];
 void bench_log(const char *fmt, ...);
 void bench_fatal(void);
+/* el arnes de PC define su propia version (llamadas a DLL reales) */
+__attribute__((weak)) xfn x64_dispatch_native(uint64_t a) { bench_log("[error] salto a codigo nativo 0x%llX\n", (unsigned long long)a); bench_fatal(); return 0; }
 
 const struct x64_ent *x64_hc[1 << 16];
 xfn x64_dispatch_slow(uint32_t rva) {
@@ -23,20 +28,9 @@ xfn x64_dispatch_slow(uint32_t rva) {
     bench_fatal();
     return 0;
 }
-xfn x64_dispatch(uint64_t a) {
-    uint32_t rva = (uint32_t)(a - g_img);
-    unsigned lo = 0, hi = x64_table_n;
-    while (lo < hi) {
-        unsigned m = (lo + hi) / 2;
-        if (x64_table[m].rva == rva) return x64_table[m].fn;
-        if (x64_table[m].rva < rva) lo = m + 1; else hi = m;
-    }
-    bench_log("[error] despacho sin destino: rva 0x%X\n", rva);
-    bench_fatal();
-    return 0;
-}
-void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X\n", a); bench_fatal(); }
-void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X\n", a); bench_fatal(); }
+xfn x64_dispatch(uint64_t a) { return x64_dispatch_fast(a); }
+__attribute__((weak)) void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X\n", a); bench_fatal(); }
+__attribute__((weak)) void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X\n", a); bench_fatal(); }
 
 uint64_t x64_mulu(uint64_t a, uint64_t b, uint64_t *hi) {
     uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
@@ -86,7 +80,7 @@ int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t)) {
         uint32_t va = *(uint32_t *)(sh + 12), rs = *(uint32_t *)(sh + 16), ro = *(uint32_t *)(sh + 20);
         if (rs && ro + rs <= n) memcpy(img + va, d + ro, rs);
     }
-    g_img = (uint32_t)(uintptr_t)img;
+    g_img = (GADDR)(uintptr_t)img; g_img_size = size_img;
     uint64_t delta = (uint64_t)g_img - base;
     uint32_t p = 0, nrel = 0;
     while (p + 8 <= rel_sz) {
@@ -98,7 +92,7 @@ int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t)) {
         }
         p += sz;
     }
-    bench_log("imagen cargada en 0x%08X (%u bytes, %u reubicaciones)\n", g_img, size_img, nrel);
+    bench_log("imagen cargada en 0x%llX (%u bytes, %u reubicaciones)\n", (unsigned long long)g_img, size_img, nrel);
     return 0;
 }
 

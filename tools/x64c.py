@@ -34,7 +34,7 @@ for a, b in zip(["ah", "ch", "dh", "bh"], R64[:4]):
 for i in range(8, 16):
     ALIAS["r%dd" % i] = ("r%d" % i, 32); ALIAS["r%dw" % i] = ("r%d" % i, 16); ALIAS["r%db" % i] = ("r%d" % i, 8)
 CALLEE = ["rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"]
-SIZE = {"BYTE": 8, "WORD": 16, "DWORD": 32, "QWORD": 64, "XMMWORD": 128}
+SIZE = {"BYTE": 8, "WORD": 16, "DWORD": 32, "QWORD": 64, "XMMWORD": 128, "OWORD": 128}
 UT = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}
 ST = {8: "int8_t", 16: "int16_t", 32: "int32_t", 64: "int64_t"}
 MASK = {8: "0xFFull", 16: "0xFFFFull", 32: "0xFFFFFFFFull", 64: "0xFFFFFFFFFFFFFFFFull"}
@@ -65,6 +65,19 @@ class PE:
             self.secs[n] = (va, vs, ro, rs)
             s += 40
 
+    def managed_start(self):
+        return self.secs[".managed"][0] if ".managed" in self.secs else 0xFFFFFFFF
+
+    def guard_dispatch(self):
+        """VA del puntero __guard_dispatch_icall_fptr (CFG): llamar por el equivale a 'call rax'."""
+        if hasattr(self, "_gd"): return self._gd
+        self._gd = None
+        pe = struct.unpack_from("<I", self.d, 0x3C)[0]
+        lc_rva = struct.unpack_from("<I", self.d, pe + 24 + 112 + 10 * 8)[0]
+        if lc_rva and self.off(lc_rva) is not None:
+            self._gd = struct.unpack_from("<Q", self.d, self.off(lc_rva) + 0x78)[0] or None
+        return self._gd
+
     def off(self, rva):
         for va, vs, ro, rs in self.secs.values():
             if va <= rva < va + rs: return ro + rva - va
@@ -90,12 +103,19 @@ class PE:
         return out
 
     def pdata(self):
+        """Funciones de .pdata. Los trozos encadenados (UNW_FLAG_CHAININFO, codigo C++ de MSVC partido) se funden
+        con la funcion anterior: todos son contiguos en este juego."""
         va, vs, ro, rs = self.secs[".pdata"]
         out = []
         for i in range(vs // 12):
             b, e, u = struct.unpack_from("<III", self.d, ro + 12 * i)
             if b == 0: break
-            out.append((b, e))
+            o = self.off(u & ~1) if not (u & 1) else None
+            chained = o is not None and (self.d[o] >> 3) & 4
+            if chained and out and out[-1][1] <= b <= out[-1][1] + 16:
+                out[-1] = (out[-1][0], e)
+            else:
+                out.append((b, e))
         return out
 
 
@@ -182,7 +202,7 @@ class Fn:
         return "(uint64_t)(%s)" % e
 
     def mem(self, op, ins, bits=None):
-        m = re.match(r"(BYTE|WORD|DWORD|QWORD|XMMWORD|TBYTE)? ?(PTR )?(.*)$", op)
+        m = re.match(r"(BYTE|WORD|DWORD|QWORD|XMMWORD|OWORD|TBYTE)? ?(PTR )?(.*)$", op)
         sz = SIZE.get(m.group(1), bits)
         rest = m.group(3)
         if not rest.startswith("[") and ":" in rest and "[" not in rest:
@@ -290,9 +310,19 @@ class Fn:
         else:
             fn = None
         self.used.update(["rax", "rcx", "rdx", "r8", "r9", "rsp"])
+        ain = self.ain_store(direct_rva)
+        # ayudantes del runtime (.text): convenciones propias (RhpByRefAssignRef lee y avanza rsi/rdi): pasar todos
+        sp = "@CSPILLALL@" if (direct_rva is not None and direct_rva < self.pe.managed_start()) or self.b < self.pe.managed_start() else "@CSPILL@"
         if direct_rva is None:
-            return ("{uint64_t t_=%s; M64(rsp-8)=%s; @CSPILL@ @XOUT@ rax=DISPATCH(t_)(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@}" % (target_expr, ret))
-        return ("M64(rsp-8)=%s; @CSPILL@ @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@" % (ret, fn))
+            return ("{uint64_t t_=%s; M64(rsp-8)=%s; %s%s @XOUT@ rax=DISPATCH(t_)(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@}" % (target_expr, ret, ain, sp))
+        return ("M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@" % (ret, ain, sp, fn))
+
+    def ain_store(self, direct_rva):
+        """rax/r10/r11 como entradas implicitas: __chkstk (rax), despacho CFG (rax), despacho de interfaces (r11),
+        barreras de escritura (conservan rax). Solo hacia el runtime (.text) y en saltos indirectos."""
+        if direct_rva is not None and direct_rva >= self.pe.managed_start(): return ""
+        self.used.update(["rax", "r10", "r11"])
+        return "g_ain[0]=rax; g_ain[1]=r10; g_ain[2]=r11; "
 
     def ilen(self, ins):
         return self.next_addr[ins.a] - ins.a
@@ -348,12 +378,19 @@ class Fn:
         xout = " ".join("%s=x%d;" % (self.xv(n), n) for n in xa)
         xin = ("x0=%s;" % self.xv(0)) if 0 in self.xmm_used else ""
         self.used.add("rax")
+        last = self.ins[-1] if self.ins else None
+        falls = last is not None and last.op not in ("ret", "jmp", "int3") and not last.op.startswith("ud")
+        fall_ain = self.ain_store(self.e) if falls else ""      # antes de declarar: puede usar r10/r11
         regs =[r for r in R64 if r in self.used and r not in ("rsp", "rcx", "rdx", "r8", "r9")]
-        o = ["uint64_t %s(uint32_t rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {" % name]
+        o = ["uint64_t %s(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {" % name]
         spill = " ".join("g_cs[%d]=%s;" % (i, r) for i, r in enumerate(CALLEE) if r in self.used)
         live_in, live_out = liveness(self)
         nb = []
         for k_, (a_, c) in enumerate(body):
+            if "@CSPILLALL@" in c:
+                lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
+                c = c.replace("@CSPILLALL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in CALLEE if r in self.used))
+                c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
             if "@CSPILL@" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 c = c.replace("@CSPILL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
@@ -364,16 +401,25 @@ class Fn:
         entry_live = live_in[0] if live_in else 0
         def init(r):
             if r in CALLEE: return ("%s=g_cs[%d]" % (r, CALLEE.index(r))) if entry_live >> RIDX[r] & 1 else r
+            if r in ("rax", "r10", "r11") and entry_live >> RIDX[r] & 1 and self.b < self.pe.managed_start(): return "%s=g_ain[%d]" % (r, ("rax", "r10", "r11").index(r))
             return ("%s=0" % r) if entry_live >> RIDX[r] & 1 else r
         if regs: o.append("  uint64_t %s;" % ", ".join(init(r) for r in regs))
-        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf;")
+        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);" % self.b)
         for ty, md in (("X128", None), ("float", "f32"), ("double", "f64")):
             ns = [n for n in sorted(self.xmm_used) if self.xmode.get(n) == md]
             if ns: o.append("  %s %s;" % (ty, ", ".join(("x%d=%s" % (n, self.xv(n))) if n < 4 else ("x%d" % n) for n in ns)))
         for a, c in body:
             if a in self.labels: o.append("L_%X:;" % a)
             o.append("  " + c)
-        o.append("  " + "{%s %s return rax;}" % (spill, xout))
+        if falls:
+            ain = fall_ain
+            if self.e in self.fnset:
+                self.ext.add("f_%X" % self.e)
+                o.append("  {%s%s %s return f_%X(rsp,rcx,rdx,r8,r9);}" % (ain, spill, xout, self.e))
+            else:
+                o.append("  {%s%s %s return TAILJMP(%s);}" % (ain, spill, xout, self.img(IMGBASE + self.e)))  # cae en la funcion siguiente
+        else:
+            o.append("  " + "{%s %s return rax;}" % (spill, xout))
         o.append("}")
         return "\n".join(o)
 
@@ -386,8 +432,8 @@ class Fn:
         if rva in self.fnset:
             self.ext.add(fn)
             self.used.update(["rcx", "rdx", "r8", "r9", "rsp"])
-            return "{@SPILL@ return %s(rsp,rcx,rdx,r8,r9);}" % fn
-        return "{@SPILL@ return TAILJMP(%s);}" % self.img(a)
+            return "{%s@SPILL@ return %s(rsp,rcx,rdx,r8,r9);}" % (self.ain_store(rva), fn)
+        return "{%s@SPILL@ return TAILJMP(%s);}" % (self.ain_store(None), self.img(a))
 
     def switch_table(self, k, reg):
         """Patron: lea rT,[rip+T]; mov eT,[rT+rI*4]; lea rB,[rip+B]; add rT,rB; jmp rT"""
@@ -404,7 +450,21 @@ class Fn:
             elif w.op == "cmp" and tbl is not None and n is None:
                 try: n = int(w.args[1], 16) + 1
                 except ValueError: pass
-        if tbl is None or base is None: return None
+        if tbl is None or base is None:
+            # patron de MSVC: lea rB,[rip+X] (X = base de la imagen); mov eT,[rB+rI*4+TABLA]; add rT,rB; jmp rT (entradas = RVA)
+            win = ins[max(0, k - 24):k]
+            for j in range(len(win) - 1, -1, -1):
+                w = win[j]
+                m = re.match(r"DWORD PTR \[(r\w+)\+r\w+\*4\+0x([0-9a-f]+)\]", w.args[1]) if w.op == "mov" and len(w.args) == 2 else None
+                if m and tbl is None:
+                    breg = m.group(1); tbl = IMGBASE + int(m.group(2), 16)
+                    for w2 in reversed(win[:j]):
+                        if w2.op == "lea" and w2.args[0] == breg and "rip" in w2.args[1] and w2.cmt.split()[:1] == ["0x%x" % IMGBASE]:
+                            base = IMGBASE; break
+                elif w.op == "cmp" and tbl is not None and base is not None and n is None:
+                    try: n = int(w.args[1], 16) + 1
+                    except (ValueError, IndexError): pass
+            if tbl is None or base is None: return None
         targets = []
         lim = n if n else 512
         for i in range(lim):
@@ -412,8 +472,7 @@ class Fn:
             if off is None: break
             t = base + struct.unpack_from("<i", self.pe.d, off)[0]
             if not (self.b <= t - IMGBASE < self.e):
-                if n: return None
-                break
+                break                            # fin de la tabla (el cmp hallado puede no ser el del indice)
             if t not in self.next_addr:      # no es inicio de instruccion: la tabla ya termino (o entrada basura)
                 if n: continue
                 break
@@ -424,6 +483,10 @@ class Fn:
         self.sw_targets[self.ins[k].a] = sorted(set(targets))
         self.used.add(ALIAS[reg][0])
         return "switch ((uint32_t)(%s - (uint64_t)g_img)) { %s default: {@SPILL@ return TAILJMP(%s);} }" % (ALIAS[reg][0], cases, ALIAS[reg][0])
+
+    def is_guard(self, t, i):
+        g = self.pe.guard_dispatch()
+        return bool(g) and "rip" in t and i.cmt.split()[:1] == ["0x%x" % g]
 
     def tr_extra(self, i, k):
         """Instrucciones poco frecuentes: cpuid, bits sueltos, SSE entero empaquetado."""
@@ -484,6 +547,51 @@ class Fn:
             if a[1].startswith("xmm"): src = self.xrd(a[1], i, "v128")
             else: sz, ad = self.mem(a[1], i); src = "({X128 t_; t_.u64[0]=M64(%s); t_.u64[1]=0; t_;})" % ad
             return "%s=X_%s(%s);" % (d, op.upper(), src)
+        if op in ("cvtdq2ps", "cvttps2dq", "cvtps2dq"):
+            self.xrec(a[0], "v")
+            d = self.x(a[0])
+            if a[1].startswith("xmm"): src = self.xrd(a[1], i, "v128")
+            else: sz, ad = self.mem(a[1], i); src = "({X128 t_; t_.u64[0]=M64(%s); t_.u64[1]=M64((%s)+8); t_;})" % (ad, ad)
+            return "%s=X_%s(%s);" % (d, op.upper(), src)
+        if op == "cmpxchg16b":
+            self.used.update(["rax", "rbx", "rcx", "rdx"])
+            sz, ad = self.mem(a[0], i)
+            return ("{uint64_t a_=%s, lo_=M64(a_), hi_=M64(a_+8); if(lo_==rax&&hi_==rdx){zf=1; M64(a_)=rbx; M64(a_+8)=rcx;} "
+                    "else {zf=0; rax=lo_; rdx=hi_;}}" % ad)
+        if op in ("rcr", "rcl") and (len(a) == 1 or a[1] == "1" or a[1] == "0x1"):
+            bits = self.size_of(a[0]); x = self.rd(a[0], i, bits); m = MASK[bits]
+            if op == "rcr":
+                r = "(((a_&%s)>>1)|((uint64_t)cf<<%d))" % (m, bits - 1); nc = "(int)(a_&1)"
+            else:
+                r = "(((a_<<1)|(uint64_t)cf)&%s)" % m; nc = "(int)((a_>>%d)&1)" % (bits - 1)
+            return "{uint64_t a_=%s; uint64_t r_=%s; cf=%s; %s}" % (x, r, nc, self.wr(a[0], i, "r_", bits))
+        if op in ("popf", "popfq"):
+            self.used.add("rsp")
+            return "{uint64_t f_=M64(rsp); rsp+=8; cf=f_&1; pf=(f_>>2)&1; zf=(f_>>6)&1; sf=(f_>>7)&1; of=(f_>>11)&1;}"
+        if op == "lahf":
+            self.used.add("rax")
+            return "rax=(rax&~0xFF00ull)|((uint64_t)(0x2u|cf|(pf<<2)|(zf<<6)|(sf<<7))<<8);"
+        if op in ("cvttpd2dq", "cvtpd2dq", "cvtpd2ps", "movlhps", "movhlps", "pshuflw"):
+            self.xrec(a[0], "v"); d = self.x(a[0])
+            src = self.xrd(a[1], i, "v128") if a[1].startswith("xmm") else None
+            if src is None:
+                sz, ad = self.mem(a[1], i); src = "({X128 t_; t_.u64[0]=M64(%s); t_.u64[1]=M64((%s)+8); t_;})" % (ad, ad)
+            if op == "cvttpd2dq": return "{X128 s_=%s; %s.s32[0]=CVTT32(s_.d[0]); %s.s32[1]=CVTT32(s_.d[1]); %s.u64[1]=0;}" % (src, d, d, d)
+            if op == "cvtpd2dq": return "{X128 s_=%s; %s.s32[0]=CVTT32(__builtin_rint(s_.d[0])); %s.s32[1]=CVTT32(__builtin_rint(s_.d[1])); %s.u64[1]=0;}" % (src, d, d, d)
+            if op == "cvtpd2ps": return "{X128 s_=%s; %s.f[0]=(float)s_.d[0]; %s.f[1]=(float)s_.d[1]; %s.u64[1]=0;}" % (src, d, d, d)
+            if op == "movlhps": return "{X128 s_=%s; %s.u64[1]=s_.u64[0];}" % (src, d)
+            if op == "movhlps": return "{X128 s_=%s; %s.u64[0]=s_.u64[1];}" % (src, d)
+            imm = int(a[2], 16)
+            return "{X128 s_=%s; %s}" % (src, " ".join("%s.u16[%d]=s_.u16[%d];" % (d, j, (imm >> (2 * j)) & 3) for j in range(4)))
+        if op == "movhpd" and a[0].startswith("xmm"):
+            self.xrec(a[0], "v"); d = self.x(a[0]); sz, ad = self.mem(a[1], i)
+            return "%s.u64[1]=M64(%s);" % (d, ad)
+        if op in ("cvtss2si", "cvtsd2si"):
+            bits = self.size_of(a[0])
+            s_ = self.xrd(a[1], i, "f32" if "ss" in op else "f64") if a[1].startswith("xmm") else None
+            if s_ is None:
+                sz, ad = self.mem(a[1], i); s_ = ("MF32(%s)" if "ss" in op else "MF64(%s)") % ad
+            return self.wr(a[0], i, "CVTT%d(__builtin_rint(%s))" % (bits, s_), bits)
         if op in ("ldmxcsr", "stmxcsr"):
             sz, ad = self.mem(a[0], i)
             return ("x64_mxcsr=M32(%s);" % ad) if op == "ldmxcsr" else ("M32(%s)=x64_mxcsr;" % ad)
@@ -607,9 +715,10 @@ class Fn:
             if t in ALIAS:
                 s = self.switch_table(k, t)
                 if s: return s
-                return "{@SPILL@ return TAILJMP(%s);}" % self.reg(t)
+                return "{%s@SPILL@ return TAILJMP(%s);}" % (self.ain_store(None), self.reg(t))
+            if self.is_guard(t, i): return "{%s@SPILL@ return TAILJMP(rax);}" % self.ain_store(None)
             sz, ad = self.mem(t, i)
-            return "{uint64_t t_=M64(%s); @SPILL@ return TAILJMP(t_);}" % ad
+            return "{uint64_t t_=M64(%s); %s@SPILL@ return TAILJMP(t_);}" % (ad, self.ain_store(None))
         if op.startswith("j") and op[1:] in CC:
             return "if(%s){%s}" % (CC[op[1:]], self.jt(int(a[0], 16)))
         if op == "call":
@@ -618,6 +727,8 @@ class Fn:
                 rva = int(t, 16) - IMGBASE
                 return self.emit_call(None, rva, i)
             if t in ALIAS: return self.emit_call(self.reg(t), None, i)
+            if self.is_guard(t, i):
+                self.used.add("rax"); return self.emit_call("rax", None, i)
             sz, ad = self.mem(t, i)
             return self.emit_call("M64(%s)" % ad, None, i)
         if op == "ret":
@@ -783,7 +894,14 @@ def use_def(fn, i):
     """Mascaras (usa, define) de los registros de proposito general de una instruccion. Conservador ante la duda."""
     op, a = i.op, i.args
     if op in ("nop", "int3") or op.startswith("nop"): return 0, 0
-    if op == "call": return ARGS_MASK | regs_in(a[0] if a else ""), CLOB_MASK
+    if op == "call":
+        g = (1 << RIDX["rax"]) if (a and fn.is_guard(a[0], i)) else 0
+        t_ = a[0] if a else ""
+        if not ISADDR(t_) or int(t_, 16) - IMGBASE < fn.pe.managed_start():
+            g |= sum(1 << RIDX[r] for r in ("rax", "r10", "r11"))
+        if (ISADDR(t_) and int(t_, 16) - IMGBASE < fn.pe.managed_start()) or fn.b < fn.pe.managed_start():
+            g |= sum(1 << RIDX[r] for r in CALLEE)      # ayudantes del runtime: pueden leer rsi/rdi (igual que @CSPILLALL@)
+        return ARGS_MASK | g | regs_in(a[0] if a else ""), CLOB_MASK
     if op == "ret": return ALL_MASK, 0
     if op == "jmp" or (op.startswith("j") and op[1:] in CC):
         t = a[0] if a else ""
@@ -804,6 +922,14 @@ def use_def(fn, i):
         d = a[0]
         if d in ALIAS: return 1 << RIDX["rsp"], regs_in(d) | (1 << RIDX["rsp"])
         return (1 << RIDX["rsp"]) | regs_in(d), 1 << RIDX["rsp"]
+    if op == "cmpxchg16b":
+        r4 = sum(1 << RIDX[r] for r in ("rax", "rbx", "rcx", "rdx"))
+        return regs_in(a[0]) | r4, (1 << RIDX["rax"]) | (1 << RIDX["rdx"])
+    if op in ("rcr", "rcl", "lahf"):
+        m = regs_in(a[0]) if a else (1 << RIDX["rax"])
+        return m, m
+    if op in ("popf", "popfq"):
+        return 1 << RIDX["rsp"], 1 << RIDX["rsp"]
     if op in ("xchg", "xadd", "cmpxchg"):
         m = regs_in(a[0]) | regs_in(a[1]) | ((1 << RIDX["rax"]) if op == "cmpxchg" else 0)
         return m, m
@@ -883,27 +1009,60 @@ def load_dis(path, wanted):
 
 
 def find_extra(pe, dis):
-    """Funciones sin .pdata (hojas, stubs de CoreRT): destinos de call/jmp directos fuera de toda funcion conocida.
-    Cada una termina donde empieza la siguiente funcion (de .pdata o extra)."""
+    """Funciones sin .pdata (hojas, stubs de CoreRT). Inicios: destinos de call directos y punteros reubicados
+    (vtables, delegados) fuera de toda funcion conocida; despues, destinos de saltos que vienen de OTRA region
+    (llamadas de cola). Cada una termina donde empieza la siguiente funcion."""
     import bisect
     fs = sorted(pe.pdata()); starts = [b for b, e in fs]
     tv = pe.secs[".text"][0]; te = tv + pe.secs[".text"][1]
     if ".managed" in pe.secs: te = max(te, pe.secs[".managed"][0] + pe.secs[".managed"][1])
-    rx = re.compile(r"^\s+[0-9a-f]+:\s+(?:call|jmp|j[a-z]+)\s+0x(1[0-9a-f]{8})\b")
-    cand = set()
+    rx = re.compile(r"^\s+([0-9a-f]+):\s+(call|jmp|j[a-z]+)\s+0x(1[0-9a-f]{8})\b")
+    def gap(r):
+        if not (tv <= r < te): return False
+        j = bisect.bisect_right(starts, r) - 1
+        return not (j >= 0 and fs[j][0] <= r < fs[j][1])
+    cand = set(); jumps = []; padc = set()
+    ra = re.compile(r"^\s+([0-9a-f]+):\s+(\S+)")
+    prev_end = True       # la instruccion anterior termina el flujo (ret/jmp/relleno)
     with open(dis) as f:
         for line in f:
+            ma = ra.match(line)
+            if ma:
+                op_ = ma.group(2)
+                pad = op_ in ("nop", "int3", "xchg") or op_.startswith("nop") or op_ in ("data16", "cs")
+                if not pad and prev_end:
+                    r0 = int(ma.group(1), 16) - IMGBASE
+                    if gap(r0): padc.add(r0)      # codigo suelto tras relleno: stubs (unboxing) sin .pdata ni reubicacion
+                prev_end = pad or op_ in ("ret", "jmp", "int3", "ud2") or op_.startswith("rep") and "ret" in line
             m = rx.match(line)
-            if m:
-                r = int(m.group(1), 16) - IMGBASE
-                if not (tv <= r < te): continue
-                j = bisect.bisect_right(starts, r) - 1
-                if j >= 0 and fs[j][0] <= r < fs[j][1]: continue
-                cand.add(r)
-    for r in pe.reloc_targets():          # punteros en datos (vtables, delegados) que apuntan a codigo
-        if tv <= r < te:
-            j = bisect.bisect_right(starts, r) - 1
-            if not (j >= 0 and fs[j][0] <= r < fs[j][1]): cand.add(r)
+            if not m: continue
+            src = int(m.group(1), 16) - IMGBASE; r = int(m.group(3), 16) - IMGBASE
+            if not gap(r): continue
+            if m.group(2) == "call": cand.add(r)
+            else: jumps.append((src, r))
+    for r in pe.reloc_targets():
+        if gap(r): cand.add(r)
+    # saltos a huecos desde otra region: llamadas de cola a funciones sin .pdata
+    for _ in range(3):
+        allst = sorted(set(starts) | cand)
+        def region(x):
+            k = bisect.bisect_right(allst, x) - 1
+            return allst[k] if k >= 0 else -1
+        add = {r for src, r in jumps if r not in cand and region(src) != region(r)}
+        if not add: break
+        cand |= add
+    # inicios tras relleno: solo si ningun salto cruza el corte (si no, partirian una funcion y sus flags)
+    js = sorted(jumps); jsrc = [a for a, b in js]
+    allst = sorted(set(starts) | cand)
+    for p_ in sorted(padc - cand):
+        k = bisect.bisect_right(allst, p_)
+        s0 = allst[k - 1] if k else tv; e0 = allst[k] if k < len(allst) else te
+        if s0 == p_: continue
+        bad = False
+        for src, t in js[bisect.bisect_left(jsrc, s0):bisect.bisect_left(jsrc, e0)]:
+            if (src < p_) != (t < p_) and s0 <= t < e0: bad = True; break
+        if not bad:
+            cand.add(p_); bisect.insort(allst, p_)
     allst = sorted(set(starts) | cand)
     out = []
     for r in sorted(cand):
@@ -920,6 +1079,24 @@ def all_funcs(pe, dis):
         os.replace(ext + ".tmp", ext)
     extra = [tuple(int(x, 16) for x in l.split()) for l in open(ext) if l.strip()]
     return sorted(set(pe.pdata()) | set(extra)), len(extra)
+
+
+# Funciones de la CRT de MSVC sustituidas por su equivalente de C (usan x87). Se identifican por RVA y se
+# comprueban por sus primeros bytes: con otro ejecutable no se aplican.
+INTRINSICS = {
+    # fmod(double x, double y): xmm0, xmm1 -> xmm0. La fmod de C es exacta (IEEE), igual que fprem.
+    0x82890: ("4881ecb8000000660f7f742450", "fmod",
+              "  g_x[0].d[0]=fmod(g_x[0].d[0], g_x[1].d[0]); g_x[0].u64[1]=0; return 0;"),
+}
+
+
+def intrinsic(pe, b):
+    it = INTRINSICS.get(b)
+    if not it: return None
+    sig, name, body = it
+    o = pe.off(b)
+    if o is None or pe.d[o:o + len(sig) // 2].hex() != sig: return None
+    return "uint64_t f_%X(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {  /* %s de la CRT */\n%s\n}" % (b, name, body)
 
 
 def main():
@@ -954,18 +1131,18 @@ def main():
         ins = by.get(b, [])
         if not ins: continue
         fn = Fn(pe, b, e, ins, fnset)
-        src = fn.run()
+        src = intrinsic(pe, b) or fn.run()
         n = sum(1 for x in ins if x.op not in ("nop", "int3"))
         stats["funcs"] += 1; stats["ins"] += n; xbytes += e - b
         stats["unimpl"] += sum(fn.unimpl.values()); unimpl.update(fn.unimpl)
-        decls = "".join("uint64_t %s(uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);\n" % x for x in sorted(fn.ext) if x != "f_%X" % b)
+        decls = "".join("uint64_t %s(GSP,uint64_t,uint64_t,uint64_t,uint64_t);\n" % x for x in sorted(fn.ext) if x != "f_%X" % b)
         cur.append(decls + src); cursz += len(src)
         if cursz > maxc: flush()
     flush()
     with open(os.path.join(outd, "dispatch_table.c"), "w") as f:
         done = [b for b, e in pick if by.get(b)]
         f.write('#include "x64rt.h"\n')
-        for b in done: f.write("uint64_t f_%X(uint32_t,uint64_t,uint64_t,uint64_t,uint64_t);\n" % b)
+        for b in done: f.write("uint64_t f_%X(GSP,uint64_t,uint64_t,uint64_t,uint64_t);\n" % b)
         f.write("const struct x64_ent x64_table[] = {\n")
         for b in done: f.write("  {0x%Xu, f_%X},\n" % (b, b))
         f.write("};\nconst unsigned x64_table_n = %d;\n" % len(done))

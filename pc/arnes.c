@@ -1,0 +1,505 @@
+/* Arnes de PC (fase 3): ejecuta el C traducido de Carrion.exe en Windows x64 con las DLL reales.
+ * Uso: arnes.exe <ruta de Carrion.exe> [argumentos del juego...]
+ * Lee el .exe de la instalacion del usuario en tiempo de ejecucion: nada del juego se copia ni se distribuye.
+ * Registro: arnes.log junto al arnes. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include "x64rt.h"
+
+/* ---------------- registro ---------------- */
+static FILE *g_log;
+static CRITICAL_SECTION g_logcs;
+void bench_log(const char *fmt, ...) {
+    va_list ap;
+    EnterCriticalSection(&g_logcs);
+    va_start(ap, fmt); vfprintf(g_log ? g_log : stderr, fmt, ap); va_end(ap);
+    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+    if (g_log) fflush(g_log);
+    LeaveCriticalSection(&g_logcs);
+}
+static void dump_traza(int n);
+void bench_fatal(void) { dump_traza(16); bench_log("[error] fin anticipado (hilo %lu)\n", GetCurrentThreadId()); if (g_log) fflush(g_log); TerminateProcess(GetCurrentProcess(), 3); }
+int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t));
+
+static uint8_t *IMG;                 /* imagen cargada */
+static uint32_t ENTRY_RVA;
+static WCHAR g_exe_path[MAX_PATH];
+
+/* ---------------- bloque de paso nativo <-> juego (ver tramp.S) ---------------- */
+struct nblk { uint64_t gpr[4]; X128 x[4]; uint64_t cs[8]; uint64_t stk[16]; uint64_t target; uint64_t ret; };
+_Static_assert(sizeof(struct nblk) == 0x130, "nblk");
+uint64_t nb_call_native(struct nblk *b);
+void nb_guest_entry(void);
+
+#define INIMG(a) ((uint64_t)(a) - (uint64_t)g_img < g_img_size)
+
+/* ---------------- estado por hilo ---------------- */
+#define GSTACK (8u << 20)
+static __thread uint64_t t_gsp;      /* rsp del juego en la llamada nativa en curso (0: ninguna) */
+static __thread uint8_t *t_stack;    /* pila del juego de este hilo */
+static __thread uint64_t t_ntarget;  /* destino nativo pendiente */
+static uint8_t *tls_tmpl; static size_t tls_raw, tls_zero; static uint64_t *tls_cbs;
+
+static void run_tls_callbacks(uint32_t reason);
+X64_TLS struct x64_traza g_traza[64];
+X64_TLS uint32_t g_traza_n;
+struct hinfo { DWORD tid; struct x64_traza *tr; volatile uint32_t *n; uint32_t visto; };
+static struct hinfo g_hilos[128]; static volatile LONG g_nhilos;
+static void ensure_thread(int main_thread) {
+    if (t_stack) return;
+    t_stack = VirtualAlloc(NULL, GSTACK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    uint8_t *teb = calloc(1, 0x2000);
+    uint8_t **tlsarr = calloc(4, sizeof(void *));
+    if (tls_tmpl) { tlsarr[0] = calloc(1, tls_raw + tls_zero + 16); memcpy(tlsarr[0], tls_tmpl, tls_raw); }
+    *(uint64_t *)(teb + 0x08) = (uint64_t)(t_stack + GSTACK);   /* StackBase */
+    *(uint64_t *)(teb + 0x10) = (uint64_t)t_stack;              /* StackLimit */
+    *(uint64_t *)(teb + 0x30) = (uint64_t)teb;                  /* Self */
+    *(uint64_t *)(teb + 0x40) = GetCurrentProcessId();
+    *(uint64_t *)(teb + 0x48) = GetCurrentThreadId();
+    *(uint64_t *)(teb + 0x58) = (uint64_t)tlsarr;               /* ThreadLocalStoragePointer */
+    *(uint64_t *)(teb + 0x60) = __readgsqword(0x60);            /* PEB real */
+    g_teb = (GADDR)teb;
+    { LONG k = InterlockedIncrement(&g_nhilos) - 1;
+      if (k < 128) { g_hilos[k].tid = GetCurrentThreadId(); g_hilos[k].tr = g_traza; g_hilos[k].n = &g_traza_n; } }
+    if (!main_thread) run_tls_callbacks(DLL_THREAD_ATTACH);
+}
+
+/* ---------------- contadores de llamadas nativas (diagnostico) ---------------- */
+#define NCONT 1024
+static struct { volatile uint64_t t; volatile LONG n; } g_cont[NCONT];
+static void contar_nativa(uint64_t t) {
+    unsigned h = (unsigned)((t >> 4) * 2654435761u) & (NCONT - 1);
+    for (int i = 0; i < 16; i++, h = (h + 1) & (NCONT - 1)) {
+        if (g_cont[h].t == t) { InterlockedIncrement(&g_cont[h].n); return; }
+        if (!g_cont[h].t && InterlockedCompareExchange64((volatile LONG64 *)&g_cont[h].t, (LONG64)t, 0) == 0) { InterlockedIncrement(&g_cont[h].n); return; }
+    }
+}
+/* nombre "modulo!exportacion+desp" de una direccion nativa */
+static void nombre_nativo(uint64_t a, char *out, size_t n) {
+    HMODULE m = NULL; char mod[MAX_PATH] = "?";
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m) || !m) {
+        snprintf(out, n, "0x%llX", (unsigned long long)a); return;
+    }
+    GetModuleFileNameA(m, mod, sizeof mod);
+    const char *base = strrchr(mod, '\\'); base = base ? base + 1 : mod;
+    uint8_t *b = (uint8_t *)m; IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    const char *best = NULL; uint64_t bd = ~0ull;
+    if (dd->VirtualAddress) {
+        IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+        DWORD *fn = (DWORD *)(b + ed->AddressOfFunctions), *nm = (DWORD *)(b + ed->AddressOfNames);
+        WORD *ord = (WORD *)(b + ed->AddressOfNameOrdinals);
+        for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+            uint64_t f = (uint64_t)b + fn[ord[i]];
+            if (f <= a && a - f < bd) { bd = a - f; best = (const char *)(b + nm[i]); }
+        }
+    }
+    if (best) snprintf(out, n, "%s!%s+0x%llX", base, best, (unsigned long long)bd);
+    else snprintf(out, n, "%s+0x%llX", base, (unsigned long long)(a - (uint64_t)b));
+}
+static void top_nativas(void) {
+    static LONG prev[NCONT];
+    int idx[6] = { -1, -1, -1, -1, -1, -1 }; LONG dv[6] = { 0 };
+    for (int h = 0; h < NCONT; h++) {
+        LONG d = g_cont[h].n - prev[h]; prev[h] = g_cont[h].n;
+        for (int k = 0; k < 6; k++) if (d > dv[k]) { for (int j = 5; j > k; j--) { dv[j] = dv[j - 1]; idx[j] = idx[j - 1]; } dv[k] = d; idx[k] = h; break; }
+    }
+    for (int k = 0; k < 6 && idx[k] >= 0; k++) {
+        char nm[300]; nombre_nativo(g_cont[idx[k]].t, nm, sizeof nm);
+        bench_log("    nativa %8ld llamadas: %s\n", dv[k], nm);
+    }
+}
+
+/* ---------------- frames: SDL_GL_SwapWindow (fps y capturas del framebuffer) ---------------- */
+static uint64_t g_swap; static volatile LONG g_frames; static WCHAR g_capdir[MAX_PATH];
+static uint64_t g_mouse1, g_mouse2, g_mouse3;     /* SDL_GetMouseState, SDL_GetGlobalMouseState, SDL_GetRelativeMouseState */
+static volatile uint32_t g_botones;               /* botones del raton del guion (SDL_BUTTON_LMASK=1, RMASK=4) */
+static void resolver_swap(void) {
+    static int hecho; if (hecho) return;
+    HMODULE m = GetModuleHandleA("SDL2.dll"); if (!m) return;
+    g_swap = (uint64_t)GetProcAddress(m, "SDL_GL_SwapWindow"); hecho = 1;
+    g_mouse1 = (uint64_t)GetProcAddress(m, "SDL_GetMouseState");
+    g_mouse2 = (uint64_t)GetProcAddress(m, "SDL_GetGlobalMouseState");
+    g_mouse3 = (uint64_t)GetProcAddress(m, "SDL_GetRelativeMouseState");
+    bench_log("[sdl] SDL2.dll cargada; SDL_GL_SwapWindow en %p\n", (void *)g_swap);
+}
+static void capturar(uint64_t win, int n) {
+    HMODULE sdl = GetModuleHandleA("SDL2.dll"), gl = GetModuleHandleA("opengl32.dll");
+    if (!sdl || !gl) return;
+    void (*getsize)(uint64_t, int *, int *) = (void *)GetProcAddress(sdl, "SDL_GL_GetDrawableSize");
+    void (*readpix)(int, int, int, int, unsigned, unsigned, void *) = (void *)GetProcAddress(gl, "glReadPixels");
+    void (*readbuf)(unsigned) = (void *)GetProcAddress(gl, "glReadBuffer");
+    void (*bindfb)(unsigned, unsigned) = NULL;
+    void *(*gpa)(const char *) = (void *)GetProcAddress(gl, "wglGetProcAddress");
+    if (gpa) bindfb = (void *)gpa("glBindFramebuffer");
+    int w = 0, h = 0; if (getsize) getsize(win, &w, &h);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || !readpix) return;
+    uint8_t *px = malloc((size_t)w * h * 4); if (!px) return;
+    if (bindfb) bindfb(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+    if (readbuf) readbuf(0x0405 /* GL_BACK */);
+    readpix(0, 0, w, h, 0x80E1 /* GL_BGRA */, 0x1401 /* UNSIGNED_BYTE */, px);
+    WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\captura_%03d.bmp", g_capdir, n);
+    FILE *f = _wfopen(fn, L"wb");
+    if (f) {
+        BITMAPFILEHEADER bf = { 0x4D42, (DWORD)(54 + (size_t)w * h * 4), 0, 0, 54 };
+        BITMAPINFOHEADER bi = { sizeof bi, w, h, 1, 32, BI_RGB, 0, 2835, 2835, 0, 0 };   /* de abajo arriba, como GL */
+        fwrite(&bf, sizeof bf, 1, f); fwrite(&bi, sizeof bi, 1, f); fwrite(px, (size_t)w * h * 4, 1, f); fclose(f);
+        bench_log("[sdl] captura %d (%dx%d) en %ls\n", n, w, h, fn);
+    }
+    free(px);
+}
+/* guion de teclas: CARRION_TECLAS="8:RETURN,10:DOWN,12.5:z" (segundos desde el primer frame) */
+struct tecla { DWORD t; int sc, sym, fase; };
+static struct tecla g_tec[64]; static int g_ntec;
+static void cargar_guion(void) {
+    char buf[1024]; if (!GetEnvironmentVariableA("CARRION_TECLAS", buf, sizeof buf)) return;
+    static const struct { const char *n; int sc, sym; } T[] = {
+        { "RETURN", 40, 13 }, { "ESCAPE", 41, 27 }, { "SPACE", 44, 32 }, { "UP", 82, 0x40000052 }, { "DOWN", 81, 0x40000051 },
+        { "LEFT", 80, 0x40000050 }, { "RIGHT", 79, 0x4000004F }, { "LSHIFT", 225, 0x400000E1 }, { "TAB", 43, 9 } };
+    for (char *tok = strtok(buf, ","); tok && g_ntec < 64; tok = strtok(NULL, ",")) {
+        char *c = strchr(tok, ':'); if (!c) continue; *c++ = 0;
+        struct tecla *k = &g_tec[g_ntec]; k->t = (DWORD)(atof(tok) * 1000); k->sc = 0;
+        for (unsigned i = 0; i < sizeof T / sizeof T[0]; i++) if (!_stricmp(c, T[i].n)) { k->sc = T[i].sc; k->sym = T[i].sym; }
+        if (!k->sc && c[0] >= 'a' && c[0] <= 'z' && !c[1]) { k->sc = 4 + (c[0] - 'a'); k->sym = c[0]; }
+        if (!_stricmp(c, "CLICK")) { k->sc = -1; k->sym = 1; }       /* boton izquierdo */
+        if (!_stricmp(c, "CLICKD")) { k->sc = -1; k->sym = 4; }      /* boton derecho */
+        if (k->sc) { bench_log("[teclas] %s a los %.1f s\n", c, k->t / 1000.0); g_ntec++; }
+    }
+}
+static void pulsar(uint64_t win, struct tecla *k, int baja) {
+    if (k->sc < 0) {
+        if (baja) g_botones |= k->sym; else g_botones &= ~k->sym;
+        bench_log("[teclas] raton %s 0x%X (frame %ld)\n", baja ? "baja" : "sube", k->sym, g_frames); return;
+    }
+    HMODULE sdl = GetModuleHandleA("SDL2.dll"); if (!sdl) return;
+    int (*push)(void *) = (void *)GetProcAddress(sdl, "SDL_PushEvent");
+    uint32_t (*wid)(uint64_t) = (void *)GetProcAddress(sdl, "SDL_GetWindowID");
+    uint8_t ev[56] = { 0 };
+    *(uint32_t *)(ev + 0) = baja ? 0x300 : 0x301;                 /* SDL_KEYDOWN / SDL_KEYUP */
+    *(uint32_t *)(ev + 8) = wid ? wid(win) : 0;
+    ev[12] = baja ? 1 : 0;                                          /* state */
+    *(int32_t *)(ev + 16) = k->sc; *(int32_t *)(ev + 20) = k->sym;
+    if (push) push(ev);
+    bench_log("[teclas] %s scancode %d (frame %ld)\n", baja ? "baja" : "sube", k->sc, g_frames);
+}
+static void antes_de_swap(uint64_t win) {
+    static DWORD t_next, t0; static int ncap;
+    LONG f = InterlockedIncrement(&g_frames);
+    DWORD now = GetTickCount();
+    if (f == 1) { t_next = now + 5000; t0 = now; cargar_guion(); bench_log("[sdl] primer frame\n"); }
+    for (int i = 0; i < g_ntec; i++) {
+        struct tecla *k = &g_tec[i];
+        if (k->fase == 0 && now - t0 >= k->t) { pulsar(win, k, 1); k->fase = 1; }
+        else if (k->fase == 1 && now - t0 >= k->t + (k->sc < 0 ? 250 : 120)) { pulsar(win, k, 0); k->fase = 2; }
+    }
+    if ((LONG)(now - t_next) >= 0 && ncap < 40) { t_next = now + 5000; capturar(win, ++ncap); }
+}
+
+/* ---------------- llamada del juego a una funcion nativa ---------------- */
+static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    struct nblk b;
+    if (target < 0x10000) {
+        uint64_t ra = M64(rsp);
+        bench_log("[error] llamada a puntero invalido 0x%llX desde rva 0x%llX (rcx=0x%llX rdx=0x%llX)\n", (unsigned long long)target,
+                  (unsigned long long)(INIMG(ra) ? ra - g_img : ra), (unsigned long long)rcx, (unsigned long long)rdx);
+        bench_fatal();
+    }
+    b.gpr[0] = rcx; b.gpr[1] = rdx; b.gpr[2] = r8; b.gpr[3] = r9;
+    memcpy(b.x, g_x, sizeof b.x);
+    for (int i = 0; i < 16; i++) b.stk[i] = M64(rsp + 0x28 + 8 * i);
+    b.target = target; contar_nativa(target);
+    if (!g_swap) resolver_swap();
+    if (target == g_swap && g_swap) antes_de_swap(rcx);
+    uint64_t cs[8]; memcpy(cs, g_cs, sizeof cs);       /* el nativo conserva los registros del juego */
+    uint64_t save = t_gsp; t_gsp = rsp;
+    nb_call_native(&b);
+    t_gsp = save;
+    if (g_botones && (target == g_mouse1 || target == g_mouse2 || target == g_mouse3) && target) b.ret |= g_botones;
+    memcpy(g_cs, cs, sizeof cs);
+    g_x[0] = b.x[0];
+    return b.ret;
+}
+static uint64_t call_native(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    return call_native_with(t_ntarget, rsp, rcx, rdx, r8, r9);
+}
+
+/* funciones del sistema que hay que emular (direccion real -> version propia) */
+struct ovr { uint64_t addr; xfn fn; const char *name; };
+static struct ovr g_ovr[64]; static int g_novr;
+static uint64_t real_of(const char *name);
+#define ARG5 M64(rsp + 0x28)
+#define ARG6 M64(rsp + 0x30)
+
+static uint64_t o_GetModuleHandleW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    if (!rcx) return g_img;
+    return call_native_with(real_of("GetModuleHandleW"), rsp, rcx, rdx, r8, r9);
+}
+static uint64_t o_GetModuleHandleExW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    if ((!rdx && !(rcx & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) || ((rcx & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && INIMG(rdx))) {
+        if (r8) { M64(r8) = g_img; }
+        return 1;
+    }
+    return call_native_with(real_of("GetModuleHandleExW"), rsp, rcx, rdx, r8, r9);
+}
+static uint64_t o_GetModuleFileNameW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    if (rcx && rcx != g_img) return call_native_with(real_of("GetModuleFileNameW"), rsp, rcx, rdx, r8, r9);
+    size_t n = wcslen(g_exe_path);
+    if (r8 == 0) return 0;
+    size_t c = n < r8 ? n : r8 - 1;
+    memcpy((void *)HP(rdx), g_exe_path, c * 2); ((WCHAR *)HP(rdx))[c] = 0;
+    return c;
+}
+static uint64_t o_RtlPcToFileHeader(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    if (INIMG(rcx)) { M64(rdx) = g_img; return g_img; }
+    return call_native_with(real_of("RtlPcToFileHeader"), rsp, rcx, rdx, r8, r9);
+}
+static uint64_t o_RtlCaptureContext(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    CONTEXT *c = (CONTEXT *)HP(rcx);
+    RtlCaptureContext(c);                       /* rellena segmentos, flags y MXCSR */
+    c->Rip = M64(rsp); c->Rsp = rsp + 8;        /* vista del juego: vuelta a la funcion que llamo */
+    c->Rcx = rcx; c->Rdx = rdx; c->R8 = r8; c->R9 = r9;
+    c->Rbx = g_cs[0]; c->Rbp = g_cs[1]; c->Rsi = g_cs[2]; c->Rdi = g_cs[3];
+    c->R12 = g_cs[4]; c->R13 = g_cs[5]; c->R14 = g_cs[6]; c->R15 = g_cs[7];
+    return 0;
+}
+static uint64_t o_CreateThread(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    /* el codigo traducido usa mas pila C que el original: reserva 64 MB por hilo */
+    uint64_t flags = ARG5, tid = ARG6;
+    HANDLE h = CreateThread((LPSECURITY_ATTRIBUTES)HP(rcx), 64u << 20, (LPTHREAD_START_ROUTINE)HP(r8), (void *)HP(r9),
+                            (DWORD)(flags | STACK_SIZE_PARAM_IS_A_RESERVATION), (DWORD *)HP(tid));
+    bench_log("[hilo] CreateThread inicio=0x%llX (rva 0x%llX) -> %p\n", (unsigned long long)r8,
+              (unsigned long long)(INIMG(r8) ? r8 - g_img : 0), h);
+    return (uint64_t)h;
+}
+
+/* vuelca las direcciones de vuelta del juego que haya en la pila (diagnostico) */
+static void dump_guest_stack(GSP rsp, int n) {
+    int k = 0;
+    for (int i = 0; i < 512 && k < n; i++) {
+        uint64_t v = M64(rsp + 8 * i);
+        if (INIMG(v) && v - g_img >= 0x1000) { bench_log("    [pila+0x%03X] rva 0x%llX\n", 8 * i, (unsigned long long)(v - g_img)); k++; }
+    }
+}
+static uint64_t o_IsProcessorFeaturePresent(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    if ((uint32_t)rcx == 0x17) { bench_log("[error] __report_gsfailure (cookie de pila): pila del juego\n"); dump_guest_stack(rsp, 16); }
+    return call_native_with(real_of("IsProcessorFeaturePresent"), rsp, rcx, rdx, r8, r9);
+}
+static uint64_t o_AddVectoredExceptionHandler(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    /* el manejador del arnes debe ir siempre primero (desvia los saltos nativos a la imagen) */
+    bench_log("[veh] el juego registra un manejador en rva 0x%llX (primero=%llu): se pone detras\n",
+              (unsigned long long)(INIMG(rdx) ? rdx - g_img : rdx), (unsigned long long)rcx);
+    return call_native_with(real_of("AddVectoredExceptionHandler"), rsp, 0, rdx, r8, r9);
+}
+static uint64_t o_SetUnhandledExceptionFilter(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    bench_log("[veh] SetUnhandledExceptionFilter rva 0x%llX\n", (unsigned long long)(INIMG(rcx) ? rcx - g_img : rcx));
+    return call_native_with(real_of("SetUnhandledExceptionFilter"), rsp, rcx, rdx, r8, r9);
+}
+static DWORD WINAPI vigia(void *p) {
+    (void)p;
+    for (int vuelta = 1;; vuelta++) {
+        Sleep(10000);
+        static LONG fprev;
+        LONG fr = g_frames;
+        bench_log("[vigia] %d s, %ld hilos del juego, %ld frames (%.1f fps)\n", vuelta * 10, g_nhilos, fr, (fr - fprev) / 10.0);
+        fprev = fr;
+        for (LONG k = 0; k < g_nhilos && k < 128; k++) {
+            struct hinfo *h = &g_hilos[k];
+            uint32_t n = *h->n, d = n - h->visto; h->visto = n;
+            if (!n) continue;
+            struct x64_traza *a = &h->tr[(n - 1) & 63], *b = &h->tr[(n - 2) & 63], *c = &h->tr[(n - 3) & 63];
+            bench_log("    hilo %5lu: %10u entradas (+%u) ultimas rva 0x%X 0x%X 0x%X\n", h->tid, n, d, a->rva, b->rva, c->rva);
+        }
+        top_nativas();
+        if (g_log) fflush(g_log);
+    }
+    return 0;
+}
+static uint64_t o_LoadLibraryExW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    uint64_t r = call_native_with(real_of("LoadLibraryExW"), rsp, rcx, rdx, r8, r9);
+    bench_log("[dll] LoadLibraryExW \"%ls\" flags 0x%llX -> %p\n", (WCHAR *)HP(rcx), (unsigned long long)r8, (void *)r);
+    return r;
+}
+static uint64_t o_LoadLibraryW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    uint64_t r = call_native_with(real_of("LoadLibraryW"), rsp, rcx, rdx, r8, r9);
+    bench_log("[dll] LoadLibraryW \"%ls\" -> %p\n", (WCHAR *)HP(rcx), (void *)r);
+    return r;
+}
+static uint64_t o_LoadLibraryA(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+    uint64_t r = call_native_with(real_of("LoadLibraryA"), rsp, rcx, rdx, r8, r9);
+    bench_log("[dll] LoadLibraryA \"%s\" -> %p\n", (char *)HP(rcx), (void *)r);
+    return r;
+}
+static WCHAR *g_cmdw; static char *g_cmda;   /* linea de comandos que ve el juego: "Carrion.exe" args */
+static uint64_t o_GetCommandLineW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { return (uint64_t)g_cmdw; }
+static uint64_t o_GetCommandLineA(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { return (uint64_t)g_cmda; }
+
+static const struct { const char *name; xfn fn; } OVR_TAB[] = {
+    { "IsProcessorFeaturePresent", o_IsProcessorFeaturePresent }, { "AddVectoredExceptionHandler", o_AddVectoredExceptionHandler },
+    { "SetUnhandledExceptionFilter", o_SetUnhandledExceptionFilter },
+    { "LoadLibraryExW", o_LoadLibraryExW }, { "LoadLibraryW", o_LoadLibraryW }, { "LoadLibraryA", o_LoadLibraryA }, { "GetCommandLineW", o_GetCommandLineW }, { "GetCommandLineA", o_GetCommandLineA },
+    { "GetModuleHandleW", o_GetModuleHandleW }, { "GetModuleHandleExW", o_GetModuleHandleExW },
+    { "GetModuleFileNameW", o_GetModuleFileNameW }, { "RtlPcToFileHeader", o_RtlPcToFileHeader },
+    { "RtlCaptureContext", o_RtlCaptureContext }, { "CreateThread", o_CreateThread },
+};
+static uint64_t real_of(const char *name) {
+    for (int i = 0; i < g_novr; i++) if (!strcmp(g_ovr[i].name, name)) return g_ovr[i].addr;
+    return 0;
+}
+
+xfn x64_dispatch_native(uint64_t a) {
+    for (int i = 0; i < g_novr; i++) if (g_ovr[i].addr == a) return g_ovr[i].fn;
+    t_ntarget = a;
+    return call_native;
+}
+
+/* ---------------- entrada desde codigo nativo a una funcion del juego ---------------- */
+uint64_t nb_guest_enter_c(struct nblk *b, uint64_t ret_nativa) {
+    ensure_thread(0);
+    uint64_t top = t_gsp ? t_gsp - 0x400 : (uint64_t)(t_stack + GSTACK - 0x100);
+    uint64_t rsp = (top & ~15ull) - 0x100 - 8;          /* entrada: rsp+8 alineado a 16 */
+    M64(rsp) = ret_nativa;
+    for (int i = 0; i < 4; i++) M64(rsp + 8 + 8 * i) = 0;
+    for (int i = 0; i < 16; i++) M64(rsp + 0x28 + 8 * i) = b->stk[i];
+    uint64_t save_gsp = t_gsp; t_gsp = rsp;
+    memcpy(g_cs, b->cs, sizeof b->cs);
+    memcpy(g_x, b->x, sizeof b->x);
+    xfn f = x64_dispatch(b->target);
+    uint64_t r = f(rsp, b->gpr[0], b->gpr[1], b->gpr[2], b->gpr[3]);
+    memcpy(b->cs, g_cs, sizeof b->cs);
+    b->x[0] = g_x[0];
+    t_gsp = save_gsp;
+    return r;
+}
+
+static void dump_traza(int n) {
+    bench_log("    ultimas funciones del juego (la mas reciente primero):\n");
+    for (int i = 1; i <= n && i <= 64 && (uint32_t)i <= g_traza_n; i++) {
+        struct x64_traza *t = &g_traza[(g_traza_n - i) & 63];
+        bench_log("      rva 0x%06X  rsp=0x%llX rcx=0x%llX vuelta=rva 0x%llX\n", t->rva, (unsigned long long)t->rsp, (unsigned long long)t->rcx,
+                  (unsigned long long)(INIMG(M64(t->rsp)) ? M64(t->rsp) - g_img : M64(t->rsp)));
+    }
+}
+static LONG CALLBACK veh(EXCEPTION_POINTERS *ep) {
+    EXCEPTION_RECORD *r = ep->ExceptionRecord; CONTEXT *c = ep->ContextRecord;
+    {   /* traza cruda, por si el registro normal falla */
+        char t[160]; DWORD w;
+        int n = wsprintfA(t, "[veh] codigo %08lX rip %p hilo %lu\r\n", r->ExceptionCode, r->ExceptionAddress, GetCurrentThreadId());
+        if (!(r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->ExceptionInformation[0] == 8)) WriteFile(GetStdHandle(STD_ERROR_HANDLE), t, n, &w, NULL);
+    }
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 8 &&
+        INIMG(r->ExceptionInformation[1])) {
+        c->R11 = r->ExceptionInformation[1];
+        c->Rip = (DWORD64)nb_guest_entry;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode == 0x406D1388 || r->ExceptionCode == DBG_PRINTEXCEPTION_C || r->ExceptionCode == 0x4001000A) return EXCEPTION_CONTINUE_SEARCH;
+    bench_log("[excepcion] codigo 0x%08lX en rip nativo %p (arnes+0x%llX, ver tools/simbolo.py) direccion 0x%llX, hilo %lu\n",
+              r->ExceptionCode, r->ExceptionAddress, (unsigned long long)((uint64_t)r->ExceptionAddress - (uint64_t)GetModuleHandleW(NULL)),
+              r->NumberParameters >= 2 ? (unsigned long long)r->ExceptionInformation[1] : 0ull, GetCurrentThreadId());
+    bench_log("    pila del juego en la ultima llamada nativa: 0x%llX\n", (unsigned long long)t_gsp);
+    dump_traza(24);
+    if (0 && t_stack) {   /* rsp del juego: el valor mas bajo dentro de su pila entre registros y pila nativa */
+        uint64_t lo = (uint64_t)t_stack, hi = lo + GSTACK, best = hi;
+        uint64_t regs[] = { c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15 };
+        for (unsigned i = 0; i < sizeof regs / 8; i++) if (regs[i] >= lo && regs[i] < best) best = regs[i];
+        for (uint64_t *q = (uint64_t *)c->Rsp; q < (uint64_t *)c->Rsp + 64; q++) if (*q >= lo && *q < best) best = *q;
+        if (best < hi) { bench_log("    rsp del juego ~0x%llX\n", (unsigned long long)best); dump_guest_stack(best & ~7ull, 12); }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X (hilo %lu)\n", a, GetCurrentThreadId()); bench_fatal(); }
+void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X (hilo %lu)\n", a, GetCurrentThreadId()); bench_fatal(); }
+
+static void run_tls_callbacks(uint32_t reason) {
+    if (!tls_cbs) return;
+    for (uint64_t *p = tls_cbs; *p; p++) {
+        bench_log("[tls] callback rva 0x%llX motivo %u\n", (unsigned long long)(*p - g_img), reason);
+        uint64_t rsp = ((uint64_t)(t_stack + GSTACK - 0x200) & ~15ull) - 8;
+        x64_dispatch(*p)(rsp, g_img, reason, 0, 0);
+    }
+}
+
+static void *alloc_img(size_t n) { return VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+
+int wmain(int argc, WCHAR **argv) {
+    InitializeCriticalSection(&g_logcs);
+    g_log = fopen("arnes.log", "w"); GetCurrentDirectoryW(MAX_PATH, g_capdir);
+    if (argc < 2) { bench_log("uso: arnes.exe <ruta de Carrion.exe> [argumentos]\n"); return 2; }
+    GetFullPathNameW(argv[1], MAX_PATH, g_exe_path, NULL);
+    FILE *f = _wfopen(g_exe_path, L"rb");
+    if (!f) { bench_log("[error] no puedo abrir el exe\n"); return 2; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *d = malloc(n); fread(d, 1, n, f); fclose(f);
+    if (x64_load_pe(d, n, alloc_img)) return 2;
+    IMG = (uint8_t *)HP(g_img);
+    memcpy(IMG, d, 0x1000);                                     /* cabeceras (el runtime las lee) */
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(IMG + ((IMAGE_DOS_HEADER *)IMG)->e_lfanew);
+    nt->OptionalHeader.ImageBase = g_img;
+    ENTRY_RVA = nt->OptionalHeader.AddressOfEntryPoint;
+    IMAGE_DATA_DIRECTORY *dd = nt->OptionalHeader.DataDirectory;
+
+    {   size_t len = wcslen(g_exe_path) + 4;
+        for (int i = 2; i < argc; i++) len += wcslen(argv[i]) + 3;
+        g_cmdw = calloc(len, 2);
+        wcscat(g_cmdw, L"\""); wcscat(g_cmdw, g_exe_path); wcscat(g_cmdw, L"\"");
+        for (int i = 2; i < argc; i++) { wcscat(g_cmdw, L" "); wcscat(g_cmdw, argv[i]); }
+        g_cmda = calloc(len * 3, 1);
+        WideCharToMultiByte(CP_ACP, 0, g_cmdw, -1, g_cmda, (int)len * 3, NULL, NULL);
+        bench_log("[arnes] linea de comandos del juego: %ls\n", g_cmdw); }
+
+    /* directorio del juego: DLL (SDL2, FMOD...) y Content se buscan ahi */
+    WCHAR dir[MAX_PATH]; wcscpy(dir, g_exe_path); *wcsrchr(dir, L'\\') = 0;
+    SetDllDirectoryW(dir); SetCurrentDirectoryW(dir);
+    /* sin esto steam_api relanza el juego original desde Steam */
+    SetEnvironmentVariableW(L"SteamAppId", L"953490"); SetEnvironmentVariableW(L"SteamGameId", L"953490");
+
+    /* tabla de funciones para RtlVirtualUnwind / RtlLookupFunctionEntry sobre direcciones del juego */
+    if (!RtlAddFunctionTable((PRUNTIME_FUNCTION)(IMG + dd[3].VirtualAddress), dd[3].Size / 12, g_img))
+        bench_log("[aviso] RtlAddFunctionTable fallo\n");
+
+    /* importaciones: direcciones reales; algunas se emulan */
+    int nimp = 0;
+    for (IMAGE_IMPORT_DESCRIPTOR *id = (void *)(IMG + dd[1].VirtualAddress); id->Name; id++) {
+        const char *dll = (const char *)(IMG + id->Name);
+        HMODULE h = LoadLibraryA(dll);
+        if (!h) { bench_log("[error] no carga %s\n", dll); return 2; }
+        uint64_t *th = (uint64_t *)(IMG + (id->OriginalFirstThunk ? id->OriginalFirstThunk : id->FirstThunk));
+        uint64_t *iat = (uint64_t *)(IMG + id->FirstThunk);
+        for (; *th; th++, iat++) {
+            const char *nm = (*th >> 63) ? NULL : (const char *)(IMG + (uint32_t)*th + 2);
+            FARPROC p = nm ? GetProcAddress(h, nm) : GetProcAddress(h, (LPCSTR)(uintptr_t)(*th & 0xFFFF));
+            if (!p) { bench_log("[error] falta %s!%s\n", dll, nm ? nm : "#ordinal"); return 2; }
+            *iat = (uint64_t)p; nimp++;
+            if (nm) for (unsigned k = 0; k < sizeof OVR_TAB / sizeof *OVR_TAB; k++)
+                if (!strcmp(nm, OVR_TAB[k].name)) g_ovr[g_novr++] = (struct ovr){ (uint64_t)p, OVR_TAB[k].fn, OVR_TAB[k].name };
+        }
+    }
+    bench_log("[arnes] imagen en 0x%llX, %d importaciones (%d emuladas), %u funciones traducidas\n",
+              (unsigned long long)g_img, nimp, g_novr, x64_table_n);
+
+    /* TLS implicito */
+    if (dd[9].Size) {
+        IMAGE_TLS_DIRECTORY64 *td = (void *)(IMG + dd[9].VirtualAddress);
+        tls_tmpl = (uint8_t *)HP(td->StartAddressOfRawData);
+        tls_raw = td->EndAddressOfRawData - td->StartAddressOfRawData; tls_zero = td->SizeOfZeroFill;
+        M32(td->AddressOfIndex) = 0;
+        tls_cbs = td->AddressOfCallBacks ? (uint64_t *)HP(td->AddressOfCallBacks) : NULL;
+        bench_log("[arnes] TLS: %zu + %zu bytes\n", tls_raw, tls_zero);
+    }
+    AddVectoredExceptionHandler(1, veh);
+    ensure_thread(1);
+    run_tls_callbacks(DLL_PROCESS_ATTACH);
+
+    CreateThread(NULL, 0, vigia, NULL, 0, NULL);
+    bench_log("[arnes] entrando en el punto de entrada (rva 0x%X)\n", ENTRY_RVA);
+    uint64_t rsp = ((uint64_t)(t_stack + GSTACK - 0x200) & ~15ull) - 8;
+    M64(rsp) = 0;
+    uint64_t r = x64_dispatch(g_img + ENTRY_RVA)(rsp, 0, 0, 0, 0);
+    bench_log("[arnes] el punto de entrada volvio: %llu\n", (unsigned long long)r);
+    return (int)r;
+}

@@ -20,8 +20,23 @@ typedef struct __attribute__((packed, aligned(4))) { double v; } PF64;
 #endif
 typedef struct __attribute__((packed)) { X128 v; } PV;
 
-/* Las direcciones del juego caben en 32 bits (imagen y monticulo por debajo de 4 GB). */
+/* Vita: las direcciones del juego caben en 32 bits (imagen y monticulo por debajo de 4 GB).
+   Arnes de PC (X64_PTR64): punteros de 64 bits, porque las DLL reales devuelven memoria en cualquier sitio. */
+#ifdef X64_PTR64
+typedef uint64_t GSP;
+typedef uint64_t GADDR;
+#define HP(a) ((uintptr_t)(a))
+#else
+typedef uint32_t GSP;
+typedef uint32_t GADDR;
 #define HP(a) ((uintptr_t)(uint32_t)(a))
+#endif
+/* Estado por hilo (registros conservados, xmm de paso, TEB): por hilo cuando hay varios hilos. */
+#ifdef X64_THREADS
+#define X64_TLS __thread
+#else
+#define X64_TLS
+#endif
 #define M8(a)   (((P8*)HP(a))->v)
 #define M16(a)  (((P16*)HP(a))->v)
 #define M32(a)  (((P32*)HP(a))->v)
@@ -30,12 +45,14 @@ typedef struct __attribute__((packed)) { X128 v; } PV;
 #define MF64(a) (((PF64*)HP(a))->v)
 #define MV(a)   (((PV*)HP(a))->v)
 
-typedef uint64_t (*xfn)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef uint64_t (*xfn)(GSP, uint64_t, uint64_t, uint64_t, uint64_t);
 struct x64_ent { uint32_t rva; xfn fn; };
-extern uint32_t g_img;          /* base donde se cargo la imagen */
-extern uint32_t g_teb;          /* bloque del hilo (gs:) */
-extern uint64_t g_cs[8];        /* registros conservados, visibles para el GC */
-extern X128 g_x[4];             /* xmm0-3 de entrada / xmm0 de salida */
+extern GADDR g_img;             /* base donde se cargo la imagen */
+extern uint32_t g_img_size;     /* tamano de la imagen en memoria */
+extern X64_TLS GADDR g_teb;     /* bloque del hilo (gs:) */
+extern X64_TLS uint64_t g_cs[8];   /* registros conservados, visibles para el GC */
+extern X64_TLS X128 g_x[4];        /* xmm0-3 de entrada / xmm0 de salida */
+extern X64_TLS uint64_t g_ain[3];  /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
 xfn x64_dispatch(uint64_t guest_addr);
 extern const struct x64_ent x64_table[];
 extern const unsigned x64_table_n;
@@ -44,12 +61,24 @@ void x64_trap(uint32_t a);
 
 extern const struct x64_ent *x64_hc[1 << 16];
 xfn x64_dispatch_slow(uint32_t rva);
+xfn x64_dispatch_native(uint64_t a);   /* destino fuera de la imagen: funcion nativa (DLL) */
 static inline xfn x64_dispatch_fast(uint64_t a) {
-    uint32_t rva = (uint32_t)a - g_img;
+    uint64_t d_ = a - (uint64_t)g_img;
+    if (__builtin_expect(d_ >= g_img_size, 0)) return x64_dispatch_native(a);
+    uint32_t rva = (uint32_t)d_;
     const struct x64_ent *e = x64_hc[(rva >> 1) & 0xFFFF];
     if (__builtin_expect(e && e->rva == rva, 1)) return e->fn;
     return x64_dispatch_slow(rva);
 }
+/* traza de diagnostico (solo arnes de PC con -DX64_TRAZA): ultimas funciones del juego en las que se entro */
+#ifdef X64_TRAZA
+struct x64_traza { uint32_t rva; uint32_t pad; uint64_t rsp, rcx; };
+extern X64_TLS struct x64_traza g_traza[64];
+extern X64_TLS uint32_t g_traza_n;
+#define X64_ENTRY(r, s, c) do { struct x64_traza *t_ = &g_traza[g_traza_n++ & 63]; t_->rva = (r); t_->rsp = (uint64_t)(s); t_->rcx = (c); } while (0)
+#else
+#define X64_ENTRY(r, s, c) ((void)0)
+#endif
 #define DISPATCH(t) x64_dispatch_fast(t)
 #define TAILJMP(t) x64_dispatch_fast(t)(rsp, rcx, rdx, r8, r9)
 #define UNIMPL(a) x64_unimpl(a)
@@ -129,6 +158,10 @@ static inline X128 X_PSRAD(X128 a, uint64_t n) { X128 r; XL(4, r.s32[j_] = a.s32
 static inline X128 X_PSRLDQ(X128 a, uint64_t n) { X128 r; XL(16, r.u8[j_] = (j_ + n < 16) ? a.u8[j_ + n] : 0) }
 static inline X128 X_PSLLDQ(X128 a, uint64_t n) { X128 r; XL(16, r.u8[j_] = ((uint64_t)j_ >= n && n < 16) ? a.u8[j_ - n] : 0) }
 static inline X128 X_CVTDQ2PD(X128 a) { X128 r; r.d[0] = a.s32[0]; r.d[1] = a.s32[1]; return r; }
+static inline X128 X_CVTDQ2PS(X128 a) { X128 r; for (int i = 0; i < 4; i++) r.f[i] = (float)a.s32[i]; return r; }
+static inline int32_t x_f2i_t(float f) { return (f >= -2147483648.0f && f < 2147483648.0f) ? (int32_t)f : INT32_MIN; }
+static inline X128 X_CVTTPS2DQ(X128 a) { X128 r; for (int i = 0; i < 4; i++) r.s32[i] = x_f2i_t(a.f[i]); return r; }
+static inline X128 X_CVTPS2DQ(X128 a) { X128 r; for (int i = 0; i < 4; i++) r.s32[i] = x_f2i_t(__builtin_rintf(a.f[i])); return r; }
 static inline X128 X_CVTPS2PD(X128 a) { X128 r; r.d[0] = a.f[0]; r.d[1] = a.f[1]; return r; }
 
 /* instrucciones lock (y xchg con memoria): cerrojo por direccion; mismo comportamiento y flags que la instruccion normal */
