@@ -1,0 +1,142 @@
+/* Cabecera del codigo traducido x86-64 -> C (prototipo de fase 0). Ver tools/x64c.py y docs/TRADUCTOR.md. */
+#ifndef X64RT_H
+#define X64RT_H
+#include <stdint.h>
+#include <math.h>
+
+typedef union { float f[4]; double d[2]; uint32_t u32[4]; uint64_t u64[2]; uint8_t u8[16]; int8_t s8[16]; uint16_t u16[8]; int16_t s16[8]; int32_t s32[4]; } X128;
+typedef struct __attribute__((packed)) { uint8_t v; } P8;
+typedef struct __attribute__((packed)) { uint16_t v; } P16;
+typedef struct __attribute__((packed)) { uint32_t v; } P32;
+typedef struct __attribute__((packed)) { uint64_t v; } P64;
+/* .NET alinea los campos float/double a 4 u 8 bytes: con X64_FP_ALIGNED (por defecto) se leen con VLDR directo.
+   Riesgo: un movss/movsd sobre direccion desalineada daria fallo de alineacion en ARM. Definir X64_FP_UNALIGNED para el modo seguro. */
+#ifdef X64_FP_UNALIGNED
+typedef struct __attribute__((packed)) { float v; } PF32;
+typedef struct __attribute__((packed)) { double v; } PF64;
+#else
+typedef struct __attribute__((packed, aligned(4))) { float v; } PF32;
+typedef struct __attribute__((packed, aligned(4))) { double v; } PF64;
+#endif
+typedef struct __attribute__((packed)) { X128 v; } PV;
+
+/* Las direcciones del juego caben en 32 bits (imagen y monticulo por debajo de 4 GB). */
+#define HP(a) ((uintptr_t)(uint32_t)(a))
+#define M8(a)   (((P8*)HP(a))->v)
+#define M16(a)  (((P16*)HP(a))->v)
+#define M32(a)  (((P32*)HP(a))->v)
+#define M64(a)  (((P64*)HP(a))->v)
+#define MF32(a) (((PF32*)HP(a))->v)
+#define MF64(a) (((PF64*)HP(a))->v)
+#define MV(a)   (((PV*)HP(a))->v)
+
+typedef uint64_t (*xfn)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
+struct x64_ent { uint32_t rva; xfn fn; };
+extern uint32_t g_img;          /* base donde se cargo la imagen */
+extern uint32_t g_teb;          /* bloque del hilo (gs:) */
+extern uint64_t g_cs[8];        /* registros conservados, visibles para el GC */
+extern X128 g_x[4];             /* xmm0-3 de entrada / xmm0 de salida */
+xfn x64_dispatch(uint64_t guest_addr);
+extern const struct x64_ent x64_table[];
+extern const unsigned x64_table_n;
+void x64_unimpl(uint32_t a);
+void x64_trap(uint32_t a);
+
+extern const struct x64_ent *x64_hc[1 << 16];
+xfn x64_dispatch_slow(uint32_t rva);
+static inline xfn x64_dispatch_fast(uint64_t a) {
+    uint32_t rva = (uint32_t)a - g_img;
+    const struct x64_ent *e = x64_hc[(rva >> 1) & 0xFFFF];
+    if (__builtin_expect(e && e->rva == rva, 1)) return e->fn;
+    return x64_dispatch_slow(rva);
+}
+#define DISPATCH(t) x64_dispatch_fast(t)
+#define TAILJMP(t) x64_dispatch_fast(t)(rsp, rcx, rdx, r8, r9)
+#define UNIMPL(a) x64_unimpl(a)
+#define TRAP(a) x64_trap(a)
+#define CLOBBER() ((void)0)
+#define PF(r) (__builtin_parity((uint8_t)(r)) == 0)
+
+static inline uint64_t CVTT32(double v) { return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? 0x80000000u : (uint32_t)(int32_t)v; }
+static inline uint64_t CVTT64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? 0x8000000000000000ull : (uint64_t)(int64_t)v; }
+uint64_t x64_mulu(uint64_t a, uint64_t b, uint64_t *hi);
+uint64_t x64_muls(uint64_t a, uint64_t b, uint64_t *hi);
+uint64_t x64_divu(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem);
+uint64_t x64_divs(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem);
+
+/* operaciones de bits sobre float/double escalares (xorps/andps/orps/andnps en modo escalar) */
+static inline uint32_t BITS32(float f) { union { float f; uint32_t u; } t = { .f = f }; return t.u; }
+static inline uint64_t BITS64(double d) { union { double d; uint64_t u; } t = { .d = d }; return t.u; }
+static inline float FB32(uint32_t u) { union { float f; uint32_t u; } t = { .u = u }; return t.f; }
+static inline double FB64(uint64_t u) { union { double d; uint64_t u; } t = { .u = u }; return t.d; }
+#define F32XOR(a, m) FB32(BITS32(a) ^ (uint32_t)(m))
+#define F32AND(a, m) FB32(BITS32(a) & (uint32_t)(m))
+#define F32OR(a, m) FB32(BITS32(a) | (uint32_t)(m))
+#define F32ANDN(a, m) FB32(~BITS32(a) & (uint32_t)(m))
+#define F64XOR(a, m) FB64(BITS64(a) ^ (uint64_t)(m))
+#define F64AND(a, m) FB64(BITS64(a) & (uint64_t)(m))
+#define F64OR(a, m) FB64(BITS64(a) | (uint64_t)(m))
+#define F64ANDN(a, m) FB64(~BITS64(a) & (uint64_t)(m))
+
+/* ---- SSE entero empaquetado (busquedas en cadenas del runtime) ---- */
+void x64_cpuid(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d);
+extern uint32_t x64_mxcsr;
+#define XL(n, body) for (int j_ = 0; j_ < (n); j_++) { body; } return r;
+static inline uint32_t X_PMOVMSKB(X128 a) { uint32_t m = 0; for (int j = 0; j < 16; j++) m |= (uint32_t)(a.u8[j] >> 7) << j; return m; }
+static inline uint32_t X_MOVMSKPS(X128 a) { uint32_t m = 0; for (int j = 0; j < 4; j++) m |= (a.u32[j] >> 31) << j; return m; }
+static inline uint32_t X_MOVMSKPD(X128 a) { return (uint32_t)(a.u64[0] >> 63) | (uint32_t)(a.u64[1] >> 63) << 1; }
+static inline X128 X_PCMPEQB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.u8[j_] == b.u8[j_] ? 0xFF : 0) }
+static inline X128 X_PCMPEQW(X128 a, X128 b) { X128 r; XL(8, r.u16[j_] = a.u16[j_] == b.u16[j_] ? 0xFFFF : 0) }
+static inline X128 X_PCMPEQD(X128 a, X128 b) { X128 r; XL(4, r.u32[j_] = a.u32[j_] == b.u32[j_] ? 0xFFFFFFFFu : 0) }
+static inline X128 X_PCMPGTB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.s8[j_] > b.s8[j_] ? 0xFF : 0) }
+static inline X128 X_PCMPGTW(X128 a, X128 b) { X128 r; XL(8, r.u16[j_] = a.s16[j_] > b.s16[j_] ? 0xFFFF : 0) }
+static inline X128 X_PCMPGTD(X128 a, X128 b) { X128 r; XL(4, r.u32[j_] = a.s32[j_] > b.s32[j_] ? 0xFFFFFFFFu : 0) }
+static inline X128 X_PUNPCKLBW(X128 a, X128 b) { X128 r; XL(8, (r.u8[2 * j_] = a.u8[j_], r.u8[2 * j_ + 1] = b.u8[j_])) }
+static inline X128 X_PUNPCKHBW(X128 a, X128 b) { X128 r; XL(8, (r.u8[2 * j_] = a.u8[8 + j_], r.u8[2 * j_ + 1] = b.u8[8 + j_])) }
+static inline X128 X_PUNPCKLWD(X128 a, X128 b) { X128 r; XL(4, (r.u16[2 * j_] = a.u16[j_], r.u16[2 * j_ + 1] = b.u16[j_])) }
+static inline X128 X_PUNPCKHWD(X128 a, X128 b) { X128 r; XL(4, (r.u16[2 * j_] = a.u16[4 + j_], r.u16[2 * j_ + 1] = b.u16[4 + j_])) }
+static inline X128 X_PUNPCKLDQ(X128 a, X128 b) { X128 r; XL(2, (r.u32[2 * j_] = a.u32[j_], r.u32[2 * j_ + 1] = b.u32[j_])) }
+static inline X128 X_UNPCKLPD(X128 a, X128 b) { X128 r; r.u64[0] = a.u64[0]; r.u64[1] = b.u64[0]; return r; }
+static inline X128 X_PSUBB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.u8[j_] - b.u8[j_]) }
+static inline X128 X_PSUBW(X128 a, X128 b) { X128 r; XL(8, r.u16[j_] = a.u16[j_] - b.u16[j_]) }
+static inline X128 X_PSUBD(X128 a, X128 b) { X128 r; XL(4, r.u32[j_] = a.u32[j_] - b.u32[j_]) }
+static inline X128 X_PSUBQ(X128 a, X128 b) { X128 r; XL(2, r.u64[j_] = a.u64[j_] - b.u64[j_]) }
+static inline X128 X_PADDB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.u8[j_] + b.u8[j_]) }
+static inline X128 X_PADDW(X128 a, X128 b) { X128 r; XL(8, r.u16[j_] = a.u16[j_] + b.u16[j_]) }
+static inline X128 X_PADDD(X128 a, X128 b) { X128 r; XL(4, r.u32[j_] = a.u32[j_] + b.u32[j_]) }
+static inline X128 X_PADDQ(X128 a, X128 b) { X128 r; XL(2, r.u64[j_] = a.u64[j_] + b.u64[j_]) }
+static inline uint8_t x_satub(int16_t v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
+static inline X128 X_PACKUSWB(X128 a, X128 b) { X128 r; XL(8, (r.u8[j_] = x_satub(a.s16[j_]), r.u8[8 + j_] = x_satub(b.s16[j_]))) }
+static inline X128 X_PMINUB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.u8[j_] < b.u8[j_] ? a.u8[j_] : b.u8[j_]) }
+static inline X128 X_PMAXUB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = a.u8[j_] > b.u8[j_] ? a.u8[j_] : b.u8[j_]) }
+static inline X128 X_PSHUFB(X128 a, X128 b) { X128 r; XL(16, r.u8[j_] = (b.u8[j_] & 0x80) ? 0 : a.u8[b.u8[j_] & 15]) }
+static inline X128 X_CMPEQPS(X128 a, X128 b) { X128 r; XL(4, r.u32[j_] = a.f[j_] == b.f[j_] ? 0xFFFFFFFFu : 0) }
+static inline X128 X_CMPEQPD(X128 a, X128 b) { X128 r; XL(2, r.u64[j_] = a.d[j_] == b.d[j_] ? ~0ull : 0) }
+static inline X128 X_ADDPS(X128 a, X128 b) { X128 r; XL(4, r.f[j_] = a.f[j_] + b.f[j_]) }
+static inline X128 X_SUBPS(X128 a, X128 b) { X128 r; XL(4, r.f[j_] = a.f[j_] - b.f[j_]) }
+static inline X128 X_MULPS(X128 a, X128 b) { X128 r; XL(4, r.f[j_] = a.f[j_] * b.f[j_]) }
+static inline X128 X_ADDPD(X128 a, X128 b) { X128 r; XL(2, r.d[j_] = a.d[j_] + b.d[j_]) }
+static inline X128 X_SUBPD(X128 a, X128 b) { X128 r; XL(2, r.d[j_] = a.d[j_] - b.d[j_]) }
+static inline X128 X_MULPD(X128 a, X128 b) { X128 r; XL(2, r.d[j_] = a.d[j_] * b.d[j_]) }
+static inline X128 X_PSRLW(X128 a, uint64_t n) { X128 r; XL(8, r.u16[j_] = n > 15 ? 0 : a.u16[j_] >> n) }
+static inline X128 X_PSRLD(X128 a, uint64_t n) { X128 r; XL(4, r.u32[j_] = n > 31 ? 0 : a.u32[j_] >> n) }
+static inline X128 X_PSRLQ(X128 a, uint64_t n) { X128 r; XL(2, r.u64[j_] = n > 63 ? 0 : a.u64[j_] >> n) }
+static inline X128 X_PSLLW(X128 a, uint64_t n) { X128 r; XL(8, r.u16[j_] = n > 15 ? 0 : (uint16_t)(a.u16[j_] << n)) }
+static inline X128 X_PSLLD(X128 a, uint64_t n) { X128 r; XL(4, r.u32[j_] = n > 31 ? 0 : a.u32[j_] << n) }
+static inline X128 X_PSLLQ(X128 a, uint64_t n) { X128 r; XL(2, r.u64[j_] = n > 63 ? 0 : a.u64[j_] << n) }
+static inline X128 X_PSRAW(X128 a, uint64_t n) { X128 r; XL(8, r.s16[j_] = (int16_t)(a.s16[j_] >> (n > 15 ? 15 : n))) }
+static inline X128 X_PSRAD(X128 a, uint64_t n) { X128 r; XL(4, r.s32[j_] = a.s32[j_] >> (n > 31 ? 31 : n)) }
+static inline X128 X_PSRLDQ(X128 a, uint64_t n) { X128 r; XL(16, r.u8[j_] = (j_ + n < 16) ? a.u8[j_ + n] : 0) }
+static inline X128 X_PSLLDQ(X128 a, uint64_t n) { X128 r; XL(16, r.u8[j_] = ((uint64_t)j_ >= n && n < 16) ? a.u8[j_ - n] : 0) }
+static inline X128 X_CVTDQ2PD(X128 a) { X128 r; r.d[0] = a.s32[0]; r.d[1] = a.s32[1]; return r; }
+static inline X128 X_CVTPS2PD(X128 a) { X128 r; r.d[0] = a.f[0]; r.d[1] = a.f[1]; return r; }
+
+/* instrucciones lock (y xchg con memoria): cerrojo por direccion; mismo comportamiento y flags que la instruccion normal */
+extern volatile uint8_t x64_locks[64];
+static inline uint32_t x64_lock(uint64_t a) {
+    uint32_t l = ((uint32_t)a >> 3) & 63;
+    while (__atomic_test_and_set(&x64_locks[l], __ATOMIC_ACQUIRE)) { }
+    return l;
+}
+static inline void x64_unlock(uint32_t l) { __atomic_clear(&x64_locks[l], __ATOMIC_RELEASE); }
+#endif

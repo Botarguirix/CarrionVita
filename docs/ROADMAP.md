@@ -1,0 +1,49 @@
+# Carrion → PS Vita · ROADMAP
+
+Decisión del usuario (14-12-2026): **objetivo 30 fps bloqueados, recortando lo necesario**, tras ver en [FASE0.md](FASE0.md) que 60 no es alcanzable.
+Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ estimación.
+
+## Qué falta (resumen)
+| Lo puede hacer la IA | Solo el usuario | Abierto |
+|---|---|---|
+| Traductor, runtime, arnés de PC, pruebas en la .62 | Subir relojes a 500/222 con PSVshell; decidir recortes que cambien el juego | Coste real con combate; audio (FMOD traducido o propio) |
+
+## Fases
+| # | Fase | Estado | Cómo se sabe que está hecha |
+|---|---|---|---|
+| 1 | **Traductor más barato** (caché en llamadas indirectas ✅, registros vivos ✅, float alineado ✅; queda: XMM sin copiar a la pila, punteros de 32 bits) | 🔶 en curso (×0,99–1,80) | Banco en la Vita: traducido ≤ 1,5× nativo en los 3 núcleos |
+| 2 | Traducir `Carrion.exe` entero y compilarlo para la Vita (`tools/traducir_todo.sh`, `tools/compilar_todo.ps1`) | 🔶 traducido; compilando | 0 instrucciones sin traducir en lo alcanzable; tamaño ARM < 60 MiB |
+| 3 | **Arnés de PC**: el C traducido, compilado para x64 con toda la memoria por debajo de 4 GB, ejecutado con las DLL reales (SDL2, OpenGL, FMOD, Lua) | ⬜ | Llega al menú y carga un nivel en el PC |
+| 4 | Capa Win32 mínima para el runtime de .NET (memoria, hilos, TLS, eventos, GC con suspensión cooperativa) | ⬜ | Igual que 3, sin `kernel32` real |
+| 5 | Vita: vitaGL (GLSL de MojoShader con su traductor), SDL2/mandos, Lua 5.4 nativo, FMOD | ⬜ | Menú y un nivel en la Vita ✅ |
+| 6 | Medir por nivel (CPU, GPU, RAM, VRAM) y **recortar hasta 30 fps** | ⬜ | 30 fps en los niveles probados, recorrido completo |
+| 7 | Convertidor en PC (el VPK lleva código traducido: solo uso personal) | ⬜ | Clon limpio → VPK funcionando |
+
+## Reglas de recorte (de `_VitaComun`, conocimiento 01, 12 y 13)
+- Se puede recortar: partículas, estelas, gore extra, luces y sombras (resolución o número), postproceso (bloom, CRT, LUT), cuerpos y enemigos lejanos que no se ven, frecuencia de actualización de cosas lejanas.
+- **No se toca:** controles, daño, choques, velocidad del juego, ritmo de los puzles.
+- Cada recorte se mide antes y después y se anota aquí con su ganancia.
+- **Autorizado por el usuario (14-12):** recortar partículas (como en Momodora), efectos de los fondos y **atajos de lógica**, lo necesario para un juego **estable**. Siguen intocables: controles, daño, choques y velocidad del juego. Cada atajo de lógica se anota aquí con lo que cambia en pantalla.
+- La lógica se mantiene a su paso fijo; si hace falta, dibujo a 30 con lógica a 60 solo si la lógica cabe (no es el caso hoy).
+
+## Presupuestos (cada build informa de ellos)
+- Frame: 33,3 ms bloqueado con `sceDisplayGetVcount` (2 vblanks).
+- RAM < 381 MiB (DMR), VRAM < 112 MiB, audio < 1 ms por frame.
+- Relojes 500 MHz CPU / 222 MHz GPU: los sube el usuario con PSVshell (más calor y desgaste). Las medidas del banco se hacen al reloj que tenga la consola y se anotan.
+- Núcleos: lógica (núcleo 0), física del juego (su propio hilo), envío de dibujo, audio; el 4.º con CapUnlocker.
+
+## Registro
+| Fecha | Cambio | Medida |
+|---|---|---|
+| 14-12 | Fase 0 cerrada | Ver FASE0.md |
+| 14-12 | Traductor: caché de despacho (65 536 entradas) en llamadas indirectas | ✅ Vita .62, 333 MHz: objetos ×2,68 → ×2,00 del nativo |
+| 14-12 | Traductor: análisis de registros vivos; solo se guardan alrededor de cada llamada los registros callee-saved vivos | (incluido en la fila anterior) muestra del 10 %: 5,31 MB ARM (×4,0 del x64) → juego entero ≈ 55 MiB |
+| 14-12 | `float`/`double` alineados a 4 (VLDR directo; modo seguro con `X64_FP_UNALIGNED`) | ✅ Vita: muelles ×1,60 → **×1,22**, objetos → **×1,80**, hash ×0,99; resultados idénticos |
+| 14-12 | **Fallo corregido:** los argumentos y retornos en xmm0-3 no pasaban entre funciones (`g_x` nunca se escribía antes de llamar ni al volver). Nuevo núcleo del banco "llamadas con float/double" para cubrirlo | ✅ Vita: resultado idéntico al nativo |
+| 14-12 | XMM en modo escalar: análisis por función; si un registro solo se usa como un `float` (o un `double`), es una variable C normal y no una unión de 128 bits. Copias de structs y código SIMD siguen en 128 bits | ✅ Vita: muelles **×1,10**, objetos ×1,89, hash ×0,99, llamadas float **×2,99** |
+
+| 14-12 | **Traducción completa** (8 procesos, 30 s): 86 807 funciones, 3,86 M instrucciones, 301 archivos C (324 MB). Añadidas `cpuid` (CPU emulada: solo SSE2), `bsr/bsf/bts/btr/btc`, `pushf`, `pause/prefetch`, `ldmxcsr` y ~45 operaciones SSE empaquetadas | `.managed` (juego): **0 sin traducir**. Runtime/CRT: 899, casi todas AVX/FMA (rutas que la CPUID emulada nunca activa), más `rcr`, `int`, `cvttpd2dq` |
+
+**Pendiente detectado:** 385 instrucciones `lock` (atómicas): hoy se traducen sin atomicidad. Con varios hilos en varios núcleos deben usar `__atomic_*` (fase 4).
+
+**Lo que más cuesta ahora: cada llamada entre funciones** (dirección de retorno en la pila del invitado, `g_cs` y `g_x` por memoria, despacho). Mejora pendiente: pasar xmm0-3 como parámetros C y no guardar `g_cs` en las funciones hoja. Se aplica retraduciendo; no bloquea las fases 2-3.

@@ -1,0 +1,5 @@
+#define RVA_K_FCALLS 0x1A9Eu
+#define RVA_K_HASH 0x19B6u
+#define RVA_K_OBJS 0x195Bu
+#define RVA_K_OBJS_INIT 0x17EDu
+#define RVA_K_SPRINGS 0x15E2u

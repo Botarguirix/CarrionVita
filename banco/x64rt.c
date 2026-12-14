@@ -1,0 +1,117 @@
+/* Runtime minimo del codigo traducido x64 -> C: estado de registros, despacho y cargador PE. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "x64rt.h"
+
+uint32_t g_img, g_teb;
+uint64_t g_cs[8];
+X128 g_x[4];
+void bench_log(const char *fmt, ...);
+void bench_fatal(void);
+
+const struct x64_ent *x64_hc[1 << 16];
+xfn x64_dispatch_slow(uint32_t rva) {
+    unsigned lo = 0, hi = x64_table_n;
+    while (lo < hi) {
+        unsigned m = (lo + hi) / 2;
+        if (x64_table[m].rva == rva) { x64_hc[(rva >> 1) & 0xFFFF] = &x64_table[m]; return x64_table[m].fn; }
+        if (x64_table[m].rva < rva) lo = m + 1; else hi = m;
+    }
+    bench_log("[error] despacho sin destino: rva 0x%X\n", rva);
+    bench_fatal();
+    return 0;
+}
+xfn x64_dispatch(uint64_t a) {
+    uint32_t rva = (uint32_t)(a - g_img);
+    unsigned lo = 0, hi = x64_table_n;
+    while (lo < hi) {
+        unsigned m = (lo + hi) / 2;
+        if (x64_table[m].rva == rva) return x64_table[m].fn;
+        if (x64_table[m].rva < rva) lo = m + 1; else hi = m;
+    }
+    bench_log("[error] despacho sin destino: rva 0x%X\n", rva);
+    bench_fatal();
+    return 0;
+}
+void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X\n", a); bench_fatal(); }
+void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X\n", a); bench_fatal(); }
+
+uint64_t x64_mulu(uint64_t a, uint64_t b, uint64_t *hi) {
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    *hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+    return (mid << 32) | (uint32_t)ll;
+}
+uint64_t x64_muls(uint64_t a, uint64_t b, uint64_t *hi) {
+    uint64_t h, l = x64_mulu(a, b, &h);
+    if ((int64_t)a < 0) h -= b;
+    if ((int64_t)b < 0) h -= a;
+    *hi = h; return l;
+}
+uint64_t x64_divu(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
+    if (hi == 0) { *rem = lo % d; return lo / d; }
+    uint64_t q = 0, r = hi;               /* division larga bit a bit (rara en el juego) */
+    for (int i = 63; i >= 0; i--) {
+        int top = (int)(r >> 63);
+        r = (r << 1) | ((lo >> i) & 1);
+        if (top || r >= d) { r -= d; q |= 1ull << i; }
+    }
+    *rem = r; return q;
+}
+uint64_t x64_divs(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
+    int neg_n = (int64_t)hi < 0, neg_d = (int64_t)d < 0;
+    if (neg_n) { lo = ~lo + 1; hi = ~hi + (lo == 0); }
+    uint64_t ad = neg_d ? (uint64_t)0 - d : d, r, q = x64_divu(hi, lo, ad, &r);
+    if (neg_n != neg_d) q = (uint64_t)0 - q;
+    if (neg_n) r = (uint64_t)0 - r;
+    *rem = r; return q;
+}
+
+/* Carga las secciones del PE en memoria por debajo de 4 GB y aplica las reubicaciones DIR64. */
+int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t)) {
+    uint32_t pe = *(uint32_t *)(d + 0x3C);
+    uint16_t nsec = *(uint16_t *)(d + pe + 6), optsz = *(uint16_t *)(d + pe + 20);
+    const uint8_t *opt = d + pe + 24;
+    uint64_t base; memcpy(&base, opt + 24, 8);
+    uint32_t size_img = *(uint32_t *)(opt + 56);
+    uint32_t rel_rva = *(uint32_t *)(opt + 112 + 5 * 8), rel_sz = *(uint32_t *)(opt + 112 + 5 * 8 + 4);
+    uint8_t *img = alloc_low(size_img);
+    if (!img) return -1;
+    memset(img, 0, size_img);
+    const uint8_t *sh = opt + optsz;
+    for (int i = 0; i < nsec; i++, sh += 40) {
+        uint32_t va = *(uint32_t *)(sh + 12), rs = *(uint32_t *)(sh + 16), ro = *(uint32_t *)(sh + 20);
+        if (rs && ro + rs <= n) memcpy(img + va, d + ro, rs);
+    }
+    g_img = (uint32_t)(uintptr_t)img;
+    uint64_t delta = (uint64_t)g_img - base;
+    uint32_t p = 0, nrel = 0;
+    while (p + 8 <= rel_sz) {
+        uint32_t page = *(uint32_t *)(img + rel_rva + p), sz = *(uint32_t *)(img + rel_rva + p + 4);
+        if (sz < 8) break;
+        for (uint32_t k = 0; k < (sz - 8) / 2; k++) {
+            uint16_t e = *(uint16_t *)(img + rel_rva + p + 8 + 2 * k);
+            if (e >> 12 == 10) { uint64_t v; memcpy(&v, img + page + (e & 0xFFF), 8); v += delta; memcpy(img + page + (e & 0xFFF), &v, 8); nrel++; }
+        }
+        p += sz;
+    }
+    bench_log("imagen cargada en 0x%08X (%u bytes, %u reubicaciones)\n", g_img, size_img, nrel);
+    return 0;
+}
+
+/* CPU que ve el codigo traducido: x86-64 basico con SSE2 y nada mas (sin SSE3/SSSE3/SSE4/POPCNT/AVX/OSXSAVE),
+   para que la CRT y el runtime de .NET elijan siempre las rutas sin AVX. */
+uint32_t x64_mxcsr = 0x1F80;
+void x64_cpuid(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
+    uint32_t leaf = (uint32_t)*a;
+    uint32_t ra = 0, rb = 0, rc = 0, rd = 0;
+    if (leaf == 0) { ra = 1; rb = 0x756E6547; rd = 0x49656E69; rc = 0x6C65746E; } /* "GenuineIntel": rutas mas probadas */
+    else if (leaf == 1) { ra = 0x000306C3; rb = 0x00010800; rc = 0; rd = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26); }
+    else if (leaf == 0x80000000u) { ra = 0x80000001u; }
+    *a = ra; *b = rb; *c = rc; *d = rd;
+}
+
+volatile uint8_t x64_locks[64];
