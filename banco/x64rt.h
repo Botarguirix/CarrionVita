@@ -71,11 +71,23 @@ static inline xfn x64_dispatch_fast(uint64_t a) {
     return x64_dispatch_slow(rva);
 }
 /* traza de diagnostico (solo arnes de PC con -DX64_TRAZA): ultimas funciones del juego en las que se entro */
+/* perfil exacto (solo arnes de PC con -DX64_PERFIL, sobre el C de tools/perfil_c.py): instrucciones x64 por funcion */
+#ifdef X64_PERFIL
+struct x64_prof { uint32_t rva; uint32_t n; uint64_t incl; struct x64_prof *padre; void *hilo; };
+void x64_prof_entra(struct x64_prof *p, uint64_t rsp, uint64_t rcx);
+void x64_prof_sale(struct x64_prof *p);
+int x64_salta(uint32_t rva);
+#define X64_BB(k) (p_.n += (k))
+#endif
 #ifdef X64_TRAZA
 struct x64_traza { uint32_t rva; uint32_t pad; uint64_t rsp, rcx; };
 extern X64_TLS struct x64_traza g_traza[64];
 extern X64_TLS uint32_t g_traza_n;
+#ifdef X64_PERFIL
+#define X64_ENTRY(r, s, c) struct x64_prof p_ __attribute__((cleanup(x64_prof_sale))); p_.rva = (r); p_.n = 0; p_.incl = 0; x64_prof_entra(&p_, (uint64_t)(s), (c))
+#else
 #define X64_ENTRY(r, s, c) do { struct x64_traza *t_ = &g_traza[g_traza_n++ & 63]; t_->rva = (r); t_->rsp = (uint64_t)(s); t_->rcx = (c); } while (0)
+#endif
 #else
 #define X64_ENTRY(r, s, c) ((void)0)
 #endif

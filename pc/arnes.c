@@ -49,6 +49,8 @@ X64_TLS struct x64_traza g_traza[64];
 X64_TLS uint32_t g_traza_n;
 struct hinfo { DWORD tid; struct x64_traza *tr; volatile uint32_t *n; uint32_t visto; };
 static struct hinfo g_hilos[128]; static volatile LONG g_nhilos;
+static WCHAR g_capdir[MAX_PATH]; static volatile LONG g_frames;
+#include "perfil.h"
 static void ensure_thread(int main_thread) {
     if (t_stack) return;
     t_stack = VirtualAlloc(NULL, GSTACK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -114,8 +116,18 @@ static void top_nativas(void) {
     }
 }
 
+#ifdef X64_PERFIL
+static void nativas_volcar(FILE *f, int reset) {
+    static LONG base[NCONT];
+    for (int h = 0; h < NCONT; h++) {
+        if (reset) base[h] = g_cont[h].n;
+        else if (g_cont[h].n != base[h]) { char nm[300]; nombre_nativo(g_cont[h].t, nm, sizeof nm); fprintf(f, "N %ld %s\n", g_cont[h].n - base[h], nm); }
+    }
+}
+#endif
+
 /* ---------------- frames: SDL_GL_SwapWindow (fps y capturas del framebuffer) ---------------- */
-static uint64_t g_swap; static volatile LONG g_frames; static WCHAR g_capdir[MAX_PATH];
+static uint64_t g_swap; 
 static uint64_t g_mouse1, g_mouse2, g_mouse3;     /* SDL_GetMouseState, SDL_GetGlobalMouseState, SDL_GetRelativeMouseState */
 static volatile uint32_t g_botones;               /* botones del raton del guion (SDL_BUTTON_LMASK=1, RMASK=4) */
 static void resolver_swap(void) {
@@ -199,6 +211,28 @@ static void antes_de_swap(uint64_t win) {
     if ((LONG)(now - t_next) >= 0 && ncap < 40) { t_next = now + 5000; capturar(win, ++ncap); }
 }
 
+/* paseo automatico (CARRION_PASEO=segundo de inicio): el raton recorre objetivos pseudoaleatorios repetibles con el boton
+   izquierdo pulsado (mover la criatura) y pulsos del derecho (agarrar); sirve de jugador para medir con movimiento. */
+static double g_paseo = -1; static int g_fps, g_psx, g_psy; static volatile int g_paseando;
+static void despues_de_swap(void) {
+    static int ini; static LARGE_INTEGER f, t0, sig; LARGE_INTEGER t;
+    if (!ini) { char b[32]; ini = 1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); sig = t0;
+        if (GetEnvironmentVariableA("CARRION_FPS", b, sizeof b)) g_fps = atoi(b);
+        if (GetEnvironmentVariableA("CARRION_PASEO", b, sizeof b)) g_paseo = atof(b); }
+    if (g_fps > 0) {
+        sig.QuadPart += f.QuadPart / g_fps; QueryPerformanceCounter(&t);
+        if (t.QuadPart > sig.QuadPart + f.QuadPart / 4) sig = t;
+        while (t.QuadPart < sig.QuadPart) { if (sig.QuadPart - t.QuadPart > f.QuadPart / 300) Sleep(1); QueryPerformanceCounter(&t); }
+    }
+    QueryPerformanceCounter(&t); double s = (double)(t.QuadPart - t0.QuadPart) / f.QuadPart;
+    perfil_frame(s);
+    if (g_paseo >= 0 && s >= g_paseo) {
+        uint32_t k = (uint32_t)((s - g_paseo) / 1.2), h = (k + 1) * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+        g_psx = 200 + (int)(h % 1520); g_psy = 150 + (int)((h >> 12) % 780); g_paseando = 1;
+        g_botones = 1u | ((k % 3 == 2) ? 4u : 0);
+    }
+}
+
 /* ---------------- llamada del juego a una funcion nativa ---------------- */
 static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
     struct nblk b;
@@ -218,6 +252,8 @@ static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_
     uint64_t save = t_gsp; t_gsp = rsp;
     nb_call_native(&b);
     t_gsp = save;
+    if (target == g_swap && g_swap) despues_de_swap();
+    if (g_paseando && target && (target == g_mouse1 || target == g_mouse2)) { if (rcx) M32(rcx) = g_psx; if (rdx) M32(rdx) = g_psy; }
     if (g_botones && (target == g_mouse1 || target == g_mouse2 || target == g_mouse3) && target) b.ret |= g_botones;
     memcpy(g_cs, cs, sizeof cs);
     g_x[0] = b.x[0];

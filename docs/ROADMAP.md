@@ -14,6 +14,7 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 | 1 | **Traductor más barato** (caché de despacho ✅, registros vivos ✅, float alineado ✅, XMM escalar ✅; queda: coste de cada llamada) | 🔶 ×0,99–1,89 (llamadas con float ×2,99) | Banco en la Vita: traducido ≤ 1,5× nativo en los 3 núcleos |
 | 2 | Traducir `Carrion.exe` entero y compilarlo para la Vita (`tools/traducir_todo.sh`, `tools/compilar_todo.ps1`) | ✅ 🖥️ 14-12: 107 388 funciones, **311/311 archivos compilan, 58,4 MiB ARM**, 0 llamadas sin definir (sin ejecutar aún) | 0 instrucciones sin traducir en lo alcanzable; tamaño ARM < 60 MiB |
 | 3 | **Arnés de PC** (`pc/`): el C traducido, compilado para x64 y ejecutado con las DLL reales (SDL2, OpenGL, FMOD, Lua) | ✅ 🖥️ 14-12: **menú y primer nivel** (tanque roto con clics del guion, criatura fuera, HUD, científicos moviéndose). 12 hilos, sin fallos en 75 s | Llega al menú y carga un nivel en el PC |
+| 3b | **¿Caben 30 fps?** Instrucciones exactas por función y nivel con el arnés (ver [FASE3B.md](FASE3B.md)) | ✅ 🖥️ 14-12: lógica a paso fijo de 60 Hz (2 por frame a 30 fps); hilo principal 1,9–4,1 M instr. x64/frame → ⚠️ 13–44 ms en la Vita | Coste por nivel y por parte, conocido |
 | 4 | Capa Win32 mínima para el runtime de .NET (memoria, hilos, TLS, eventos, GC con suspensión cooperativa) | ⬜ | Igual que 3, sin `kernel32` real |
 | 5 | Vita: vitaGL (GLSL de MojoShader con su traductor), SDL2/mandos, Lua 5.4 nativo, FMOD | ⬜ | Menú y un nivel en la Vita ✅ |
 | 6 | Medir por nivel (CPU, GPU, RAM, VRAM) y **recortar hasta 30 fps** | ⬜ | 30 fps en los niveles probados, recorrido completo |
@@ -49,8 +50,11 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 | 14-12 | Instrucciones `lock` y `xchg` con memoria: cerrojo por dirección (64 spinlocks), mismos flags que la instrucción normal | 🖥️ banco idéntico |
 
 | 14-12 | **Fase 3, arnés de PC.** Fallos del traductor que salieron al ejecutar (todos habrían roto también la Vita): saltos CFG sin `rax`; 404 funciones de la CRT partidas en trozos encadenados de `.pdata` (rompía la cookie de pila); `rax`/`r10`/`r11` como entradas implícitas de los ayudantes del runtime (`__chkstk`, despacho de interfaces, `CompareExchange`); funciones que caen en la siguiente; tablas de `switch` de MSVC con RVA; stubs de unboxing sin `.pdata` ni reubicación; ayudantes con convención propia que leen y avanzan `rsi`/`rdi` (`RhpByRefAssignRef`); `cmpxchg16b`, `rcr`, `popf`, `lahf`, `cvt*pd`, `cvtss2si`, `movhlps`/`movlhps`, `pshuflw`; `fmod` de la CRT (x87) sustituida por la de C | 🖥️ 107 626 funciones |
+| 14-12 | **Fase 3b:** perfil exacto (`tools/perfil_c.py`, `pc/perfil.h`), límite de fps (`CARRION_FPS`), paseo automático de la criatura (`CARRION_PASEO`), `pc/medir_nivel.ps1` | 🖥️ 10 niveles: ver FASE3B.md |
 | 14-12 | Arnés: traza de las últimas 64 funciones por hilo (`-DX64_TRAZA`), vigía cada 10 s (fps, actividad por hilo, funciones nativas más llamadas con su nombre), capturas del framebuffer cada 5 s, guion de teclado y ratón (`CARRION_TECLAS="6:RETURN,14:CLICK"`) | 🖥️ menú a ~2300 fps y primer nivel a ~650 fps en el PC (RTX, sin vsync, con la traza activa) |
 
 **Atómicas:** las 385 instrucciones `lock` ya pasan por un cerrojo por dirección (ver arriba). Falta comprobarlo con varios hilos reales (fase 4).
+
+**Prioridad tras la fase 3b:** en la estimación pesan más las llamadas (50 000–100 000 por frame) que las instrucciones: abaratar las llamadas es lo primero, y no cambia el juego. Overworld: la carga de zonas (730 M instrucciones) tiene que salir del hilo principal.
 
 **Lo que más cuesta ahora: cada llamada entre funciones** (dirección de retorno en la pila del invitado, `g_cs` y `g_x` por memoria, despacho). Mejora pendiente: pasar xmm0-3 como parámetros C y no guardar `g_cs` en las funciones hoja. Se aplica retraduciendo; no bloquea las fases 2-3.

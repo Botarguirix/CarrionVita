@@ -1,9 +1,10 @@
 # Compila el C traducido para x64 (arnes de PC) y enlaza pc\arnes.exe en work\arnes. Reanuda: salta .o hechos.
-param([string]$Src = "D:\Proyectos\CarrionVita\work\full", [string]$Out = "D:\Proyectos\CarrionVita\work\arnes", [int]$Hilos = 8, [switch]$Limpiar)
+param([string]$Src = "D:\Proyectos\CarrionVita\work\full", [string]$Out = "D:\Proyectos\CarrionVita\work\arnes", [int]$Hilos = 8, [switch]$Limpiar, [switch]$Perfil)
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 if ($Limpiar) { Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $flags = @("-O1", "-DX64_PTR64", "-DX64_THREADS", "-DX64_TRAZA", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", "D:\Proyectos\CarrionVita\tools")
+if ($Perfil) { $flags += "-DX64_PERFIL" }   # usar con -Src work\full_perfil (tools/perfil_c.py) y -Out work\arnes_perfil
 $t0 = Get-Date
 # objetos huerfanos (su .c ya no existe tras retraducir): fuera
 $validos = @{}; Get-ChildItem $Src -Recurse -Filter *.c | ForEach-Object { $validos[(($_.Directory.Name) + "_" + $_.BaseName + ".o")] = 1 }
