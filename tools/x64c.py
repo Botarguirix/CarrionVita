@@ -398,7 +398,7 @@ class Fn:
         return "g_x[%d]%s" % (n, "" if not md else (".f[0]" if md == "f32" else ".d[0]"))
 
     def emit(self, body):
-        name = "f_%X" % self.b
+        name = getattr(self, "name", "f_%X" % self.b)
         xa = [n for n in sorted(self.xmm_used) if n < 4]
         def xarg(n):
             if n not in self.xmm_used: return "xa%d" % n          # no lo toca: pasa el que recibio
@@ -448,7 +448,7 @@ class Fn:
             if r in ("rax", "r10", "r11") and entry_live >> RIDX[r] & 1 and self.b < self.pe.managed_start(): return "%s=g_ain[%d]" % (r, ("rax", "r10", "r11").index(r))
             return ("%s=0" % r) if entry_live >> RIDX[r] & 1 else r
         if regs: o.append("  uint64_t %s;" % ", ".join(init(r) for r in regs))
-        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);%s%s" % (self.b,
+        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);%s%s" % (getattr(self, "rva", self.b),
                  " uint64_t ep_;" if getattr(self, "need_ep", False) else "",
                  " g_cs[8]++;" if self.b < self.pe.managed_start() and self.b not in CONV else "") + xret_ent)   # runtime que puede llegar al GC
         for ty, md in (("X128", None), ("float", "f32"), ("double", "f64")):
@@ -481,6 +481,19 @@ class Fn:
             self.used.update(["rcx", "rdx", "r8", "r9", "rsp"])
             return "{%s@SPILL@ return %s(rsp,H,rcx,rdx,r8,r9@XA@);}" % (self.ain_store(rva), fn)
         return "{%s@SPILL@ return TAILJMP(%s@XA@);}" % (self.ain_store(None), self.img(a))
+
+    def con_catch(self, src):
+        """Funcion con bloques catch: el cuerpo pasa a b_X y f_X lo llama con un punto de retorno (x64_con_catch, banco/x64rt.c).
+        Por cada punto de reanudacion R se genera f_R: la misma funcion empezando en R. Solo rbp y rsp valen ahi: el JIT de
+        .NET Core 3.1 deja en la pila todo lo que cruza un catch."""
+        s = src.replace("uint64_t f_%X(X64_P) {" % self.b, "static uint64_t b_%X(X64_P) {" % self.b, 1)
+        out = [s, "static const struct x64_marco m_%X = {0x%Xu, 0x%Xu, b_%X};" % (self.b, self.b, self.e, self.b),
+               "uint64_t f_%X(X64_P) { return x64_con_catch(&m_%X, rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3); }" % (self.b, self.b)]
+        for r in CATCH[self.b]:
+            g = Fn(self.pe, self.b, self.e, [Ins(IMGBASE + self.b - 1, "jmp 0x%x" % (IMGBASE + r))] + self.ins, self.fnset)
+            g.name = "f_%X" % r; g.rva = r
+            out.append(g.run()); self.ext |= g.ext
+        return "\n".join(out)
 
     def switch_table(self, k, reg):
         """Patron: lea rT,[rip+T]; mov eT,[rT+rI*4]; lea rB,[rip+B]; add rT,rB; jmp rT"""
@@ -759,6 +772,8 @@ class Fn:
         if op == "jmp":
             t = a[0]
             if ISADDR(t): return self.jt(int(t, 16))
+            if i.a - IMGBASE == REANUDA and t == "rax" and CATCH:
+                self.used.update(["rax", "rsp"]); return "{@SPILL@ x64_reanudar(H,rsp,rax);}"
             if t in ALIAS:
                 s = self.switch_table(k, t)
                 if s: return s
@@ -1182,6 +1197,35 @@ def intrinsic(pe, b):
 
 
 EPOCA = bool(os.environ.get("X64C_EPOCA"))
+CATCH = {}  # rva de la funcion -> puntos de reanudacion tras un catch: ver puntos_catch
+REANUDA = 0x3585E  # RhpCallCatchFunclet: "mov rsp,r8; jmp rax" (rax: punto de reanudacion)
+
+
+def puntos_catch(pe, dis, funcs):
+    """Un bloque catch es una funcion aparte que devuelve (lea rax,[rip+X]; epilogo; ret) la direccion X de OTRA funcion
+    por la que sigue el programa. Devuelve {rva de esa funcion: [X...]}."""
+    import bisect
+    ms = pe.managed_start(); ini = [b for b, e in funcs]; res = collections.defaultdict(set)
+    def de(rva):
+        k = bisect.bisect_right(ini, rva) - 1
+        return funcs[k] if k >= 0 and rva < funcs[k][1] else None
+    pend = None
+    for line in open(dis, errors="replace"):
+        if pend is None and "lea    rax,[rip" not in line: continue
+        m = line_re.match(line.rstrip("\n"))
+        if not m: continue
+        a = int(m.group(1), 16) - IMGBASE; t = m.group(2)
+        if a < ms: continue
+        if t.startswith("lea    rax,[rip"):
+            x = int(t.split("#")[1].split()[0], 16) - IMGBASE; f, g = de(a), de(x)
+            pend = (g[0], x) if f and g and f[0] != g[0] and x != g[0] and x >= ms else None
+        elif re.match(r"(add|lea)\s+rsp,|pop\s|movaps xmm\d+,XMMWORD PTR \[r[sb]p", t): pass
+        else:
+            if t.startswith("ret"): res[pend[0]].add(pend[1])
+            pend = None
+    return res
+
+
 CONV = {}   # rva del runtime -> (clase, lee, escribe): ver conv_runtime
 
 
@@ -1248,6 +1292,11 @@ def main():
         with open(sys.argv[3] + ".conv", "w") as f:
             for b, (c, rd, wr) in sorted(cv.items()): f.write("%s %X %X %X\n" % (c, b, rd, wr))
         print("convencion del runtime:", collections.Counter(c for c, _, _ in cv.values())); return
+    if sys.argv[1] == "--catch":
+        pe = PE(sys.argv[2]); fs, _ = all_funcs(pe, sys.argv[3]); cs = puntos_catch(pe, sys.argv[3], fs)
+        with open(sys.argv[3] + ".catch", "w") as f:
+            for b in sorted(cs): f.write("%X %s\n" % (b, " ".join("%X" % x for x in sorted(cs[b]))))
+        print("funciones con catch: %d, puntos de reanudacion: %d" % (len(cs), sum(map(len, cs.values())))); return
     if sys.argv[1] == "--extra":
         pe = PE(sys.argv[2]); fs, n = all_funcs(pe, sys.argv[3]); print("funciones extra sin .pdata:", n); return
     exe, dis, outd = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1257,6 +1306,8 @@ def main():
     pe = PE(exe)
     funcs, _ = all_funcs(pe, dis)
     load_conv(dis)
+    if os.path.exists(dis + ".catch"):
+        for l in open(dis + ".catch"): CATCH[int(l.split()[0], 16)] = [int(x, 16) for x in l.split()[1:]]
     mva, msz = pe.secs[".managed"][0:2] if ".managed" in pe.secs else (0, 0)
     fnset = set(b for b, e in funcs)
     if sel.startswith("rva:"):
@@ -1281,6 +1332,7 @@ def main():
         if not ins: continue
         fn = Fn(pe, b, e, ins, fnset)
         src = intrinsic(pe, b) or fn.run()
+        if b in CATCH: src = fn.con_catch(src)
         n = sum(1 for x in ins if x.op not in ("nop", "int3"))
         stats["funcs"] += 1; stats["ins"] += n; xbytes += e - b
         stats["unimpl"] += sum(fn.unimpl.values()); unimpl.update(fn.unimpl)
@@ -1290,6 +1342,7 @@ def main():
     flush()
     with open(os.path.join(outd, "dispatch_table.c"), "w") as f:
         done = [b for b, e in pick if by.get(b)]
+        done = sorted(done + [r for b in done for r in CATCH.get(b, [])])
         f.write('#include "x64rt.h"\n')
         for b in done: f.write("uint64_t f_%X(X64_P);\n" % b)
         f.write("const struct x64_ent x64_table[] = {\n")

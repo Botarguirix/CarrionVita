@@ -5,6 +5,7 @@ N="${1:-8}"; T=/mnt/d/Proyectos/CarrionVita/tools
 cd ~/carr; rm -rf full; mkdir -p full
 rm -f dis_all.txt.extra; python3 -I $T/x64c.py --extra carrion.exe dis_all.txt
 rm -f dis_all.txt.conv; python3 -I $T/x64c.py --conv carrion.exe dis_all.txt
+python3 -I $T/x64c.py --catch carrion.exe dis_all.txt
 BOUNDS=$(python3 -I - "$N" <<'PY'
 import sys; sys.path.insert(0, "/mnt/d/Proyectos/CarrionVita/tools")
 import x64c

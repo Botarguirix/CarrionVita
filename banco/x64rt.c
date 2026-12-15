@@ -26,6 +26,34 @@ xfn x64_dispatch_slow(uint32_t rva) {
     return 0;
 }
 xfn x64_dispatch(uint64_t a) { return x64_dispatch_fast(a); }
+
+/* ver x64rt.h. Tras el salto, un nuevo catch en la misma funcion vuelve a entrar por el mismo punto. */
+volatile uint32_t x64_n_catch;
+#ifdef X64_TRAZA
+volatile uint32_t x64_n_marcos;    /* entradas en funciones con catch, para medir su coste (arnes) */
+#endif
+__attribute__((noinline)) uint64_t x64_con_catch(const struct x64_marco *m, X64_P) {
+    struct x64_catch c; struct x64_hilo *volatile h = H; uint64_t r;
+#ifdef X64_TRAZA
+    __atomic_add_fetch(&x64_n_marcos, 1, __ATOMIC_RELAXED);
+#endif
+    c.prev = H->cat; c.m = m; c.sp = rsp; H->cat = &c;
+    if (__builtin_setjmp(c.jb) == 0) r = m->cuerpo(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
+    else { struct x64_hilo *k = h; r = x64_dispatch(k->cat_pc)(k->cat_sp, k, 0, 0, 0, 0, 0, 0, 0, 0); }
+    h->cat = c.prev;
+    return r;
+}
+__attribute__((noinline)) static void x64_salta_a(struct x64_catch *c) { __builtin_longjmp(c->jb, 1); }
+void x64_reanudar(struct x64_hilo *H, GSP sp, uint64_t pc) {
+    struct x64_catch *c = H->cat; uint32_t rva = (uint32_t)(pc - g_img);
+    while (c && c->sp <= sp) c = c->prev;          /* marcos por debajo: abandonados por la excepcion */
+    if (!c || rva < c->m->lo || rva >= c->m->hi) {
+        bench_log("[error] catch sin marco: rva 0x%X, marco 0x%X\n", rva, c ? c->m->lo : 0); bench_fatal();
+    }
+    __atomic_add_fetch(&x64_n_catch, 1, __ATOMIC_RELAXED);
+    H->cat = c; H->cat_pc = pc; H->cat_sp = sp;
+    x64_salta_a(c); __builtin_unreachable();
+}
 __attribute__((weak)) void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X\n", a); bench_fatal(); }
 __attribute__((weak)) void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X\n", a); bench_fatal(); }
 

@@ -81,6 +81,28 @@ static void contar_nativa(uint64_t t) {
         if (!g_cont[h].t && InterlockedCompareExchange64((volatile LONG64 *)&g_cont[h].t, (LONG64)t, 0) == 0) { InterlockedIncrement(&g_cont[h].n); return; }
     }
 }
+/* inventario (fase 4a): nombre con el que el juego pidio cada funcion (importacion o GetProcAddress) y quien la llama */
+#define NSIMB 2048
+static struct { uint64_t a; const char *dll, *nom; char org; } g_simb[NSIMB]; static volatile LONG g_nsimb;
+static void simbolo_pedido(uint64_t a, const char *dll, const char *nom, char org) {
+    if (!a) return;
+    for (LONG i = 0; i < g_nsimb && i < NSIMB; i++) if (g_simb[i].a == a && g_simb[i].nom && !strcmp(g_simb[i].nom, nom)) return;
+    LONG k = InterlockedIncrement(&g_nsimb) - 1;
+    if (k < NSIMB) { g_simb[k].dll = _strdup(dll); g_simb[k].org = org; g_simb[k].a = a; g_simb[k].nom = _strdup(nom); }
+}
+#define NLLAM 8192
+static struct { volatile uint64_t k; volatile LONG n; } g_llam[NLLAM];   /* clave: destino (48 bits) mezclado con rva de vuelta */
+static struct { uint64_t t; uint32_t ret; } g_llamd[NLLAM];
+static void contar_llamador(uint64_t t, uint64_t ret) {
+    uint32_t r = (uint32_t)(ret - (uint64_t)g_img < g_img_size ? ret - g_img : 0);
+    uint64_t k = (t * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)r * 0xC2B2AE3D27D4EB4Full) | 1;
+    unsigned h = (unsigned)(k >> 40) & (NLLAM - 1);
+    for (int i = 0; i < 32; i++, h = (h + 1) & (NLLAM - 1)) {
+        if (g_llam[h].k == k) { InterlockedIncrement(&g_llam[h].n); return; }
+        if (!g_llam[h].k && InterlockedCompareExchange64((volatile LONG64 *)&g_llam[h].k, (LONG64)k, 0) == 0) {
+            g_llamd[h].t = t; g_llamd[h].ret = r; InterlockedIncrement(&g_llam[h].n); return; }
+    }
+}
 /* nombre "modulo!exportacion+desp" de una direccion nativa */
 static void nombre_nativo(uint64_t a, char *out, size_t n) {
     HMODULE m = NULL; char mod[MAX_PATH] = "?";
@@ -117,6 +139,17 @@ static void top_nativas(void) {
     }
 }
 
+/* inventario.txt: S origen dll nombre direccion | N llamadas direccion modulo!export | C llamadas direccion rva_vuelta */
+static void inventario_volcar(void) {
+    WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\inventario.txt", g_capdir);
+    FILE *f = _wfopen(fn, L"w"); if (!f) return;
+    fprintf(f, "F %ld\n", g_frames);
+    for (LONG i = 0; i < g_nsimb && i < NSIMB; i++) if (g_simb[i].nom) fprintf(f, "S %c %s %s %llX\n", g_simb[i].org, g_simb[i].dll, g_simb[i].nom, (unsigned long long)g_simb[i].a);
+    for (int h = 0; h < NCONT; h++) if (g_cont[h].n) { char nm[300]; nombre_nativo(g_cont[h].t, nm, sizeof nm); fprintf(f, "N %ld %llX %s\n", g_cont[h].n, (unsigned long long)g_cont[h].t, nm); }
+    for (int h = 0; h < NLLAM; h++) if (g_llam[h].n) fprintf(f, "C %ld %llX %X\n", g_llam[h].n, (unsigned long long)g_llamd[h].t, g_llamd[h].ret);
+    fclose(f);
+}
+
 #ifdef X64_PERFIL
 static void nativas_volcar(FILE *f, int reset) {
     static LONG base[NCONT];
@@ -129,8 +162,32 @@ static void nativas_volcar(FILE *f, int reset) {
 
 /* ---------------- frames: SDL_GL_SwapWindow (fps y capturas del framebuffer) ---------------- */
 static uint64_t g_swap; 
+static uint64_t g_poll;                           /* SDL_PollEvent: se ocultan la perdida de foco y el minimizado */
 static uint64_t g_mouse1, g_mouse2, g_mouse3;     /* SDL_GetMouseState, SDL_GetGlobalMouseState, SDL_GetRelativeMouseState */
 static volatile uint32_t g_botones;               /* botones del raton del guion (SDL_BUTTON_LMASK=1, RMASK=4) */
+/* aislamiento del escritorio: nunca pantalla completa, ventana fuera de los monitores (CARRION_VER=1: a la vista), sin activarse,
+   sin mover el cursor del usuario ni leer su raton */
+static uint64_t w_crea, w_full, w_pos, w_show, w_warp; static void (*w_getpos)(uint64_t, int *, int *);
+static uint64_t g_win, w_flags; static HWND g_hwnd;
+static int a_la_vista(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_VER", b, sizeof b) && b[0] == '1'; } return v; }
+static int x_ventana(void) { return a_la_vista() ? 60 : GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 200; }
+static BOOL CALLBACK busca_hwnd(HWND h, LPARAM p) { char c[64]; GetClassNameA(h, c, sizeof c); if (!strcmp(c, "SDL_app")) { *(HWND *)p = h; return FALSE; } return TRUE; }
+/* devuelve 1 si la llamada ya esta atendida */
+static int ventana_antes(uint64_t t, struct nblk *b) {
+    if (!t) return 0;
+    if (t == w_full || t == w_warp) { b->ret = 0; return 1; }
+    if (t == w_crea) { b->gpr[1] = (uint32_t)x_ventana(); b->gpr[2] = 60; b->stk[1] = (b->stk[1] & ~0x1005ull) | 8; }   /* ni FULLSCREEN ni SHOWN; HIDDEN */
+    if (t == w_pos) { b->gpr[1] = (uint32_t)x_ventana(); b->gpr[2] = 60; }
+    if (t == w_show && g_hwnd) { ShowWindow(g_hwnd, SW_SHOWNOACTIVATE); b->ret = 0; return 1; }
+    return 0;
+}
+static void ventana_despues(uint64_t t, struct nblk *b) {
+    if (t && t == w_flags) b->ret |= 0x600;      /* INPUT_FOCUS | MOUSE_FOCUS: MonoGame solo lee los botones con el raton encima */
+    if (!t || t != w_crea || !b->ret) return;
+    g_win = b->ret; EnumThreadWindows(GetCurrentThreadId(), busca_hwnd, (LPARAM)&g_hwnd);
+    if (g_hwnd) SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+    bench_log("[sdl] ventana creada sin pantalla completa, x=%d (hwnd %p)\n", x_ventana(), (void *)g_hwnd);
+}
 static void resolver_swap(void) {
     static int hecho; if (hecho) return;
     HMODULE m = GetModuleHandleA("SDL2.dll"); if (!m) return;
@@ -138,6 +195,10 @@ static void resolver_swap(void) {
     g_mouse1 = (uint64_t)GetProcAddress(m, "SDL_GetMouseState");
     g_mouse2 = (uint64_t)GetProcAddress(m, "SDL_GetGlobalMouseState");
     g_mouse3 = (uint64_t)GetProcAddress(m, "SDL_GetRelativeMouseState");
+    g_poll = (uint64_t)GetProcAddress(m, "SDL_PollEvent");
+    w_crea = (uint64_t)GetProcAddress(m, "SDL_CreateWindow"); w_full = (uint64_t)GetProcAddress(m, "SDL_SetWindowFullscreen");
+    w_pos = (uint64_t)GetProcAddress(m, "SDL_SetWindowPosition"); w_show = (uint64_t)GetProcAddress(m, "SDL_ShowWindow");
+    w_flags = (uint64_t)GetProcAddress(m, "SDL_GetWindowFlags"); w_warp = (uint64_t)GetProcAddress(m, "SDL_WarpMouseInWindow"); w_getpos = (void *)GetProcAddress(m, "SDL_GetWindowPosition");
     bench_log("[sdl] SDL2.dll cargada; SDL_GL_SwapWindow en %p\n", (void *)g_swap);
 }
 static void capturar(uint64_t win, int n) {
@@ -161,7 +222,8 @@ static void capturar(uint64_t win, int n) {
         BITMAPFILEHEADER bf = { 0x4D42, (DWORD)(54 + (size_t)w * h * 4), 0, 0, 54 };
         BITMAPINFOHEADER bi = { sizeof bi, w, h, 1, 32, BI_RGB, 0, 2835, 2835, 0, 0 };   /* de abajo arriba, como GL */
         fwrite(&bf, sizeof bf, 1, f); fwrite(&bi, sizeof bi, 1, f); fwrite(px, (size_t)w * h * 4, 1, f); fclose(f);
-        bench_log("[sdl] captura %d (%dx%d) en %ls\n", n, w, h, fn);
+        uint32_t (*wf)(uint64_t) = (void *)GetProcAddress(sdl, "SDL_GetWindowFlags");
+        bench_log("[sdl] captura %d (%dx%d) ventana 0x%X en %ls\n", n, w, h, wf ? wf(win) : 0, fn);
     }
     free(px);
 }
@@ -214,7 +276,7 @@ static void antes_de_swap(uint64_t win) {
 
 /* paseo automatico (CARRION_PASEO=segundo de inicio): el raton recorre objetivos pseudoaleatorios repetibles con el boton
    izquierdo pulsado (mover la criatura) y pulsos del derecho (agarrar); sirve de jugador para medir con movimiento. */
-static double g_paseo = -1; static int g_fps, g_psx, g_psy; static volatile int g_paseando;
+static double g_paseo = -1; static int g_fps, g_psx = 960, g_psy = 540; static volatile int g_paseando;
 static void despues_de_swap(void) {
     static int ini; static LARGE_INTEGER f, t0, sig; LARGE_INTEGER t;
     if (!ini) { char b[32]; ini = 1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); sig = t0;
@@ -234,6 +296,15 @@ static void despues_de_swap(void) {
     }
 }
 
+/* con MOUSE_FOCUS, MonoGame toma la posicion del evento de movimiento */
+static void mover_raton(uint64_t win) {
+    static int ux = -1, uy = -1; if (g_psx == ux && g_psy == uy) return;
+    HMODULE sdl = GetModuleHandleA("SDL2.dll"); if (!sdl) return;
+    int (*push)(void *) = (void *)GetProcAddress(sdl, "SDL_PushEvent"); uint32_t (*wid)(uint64_t) = (void *)GetProcAddress(sdl, "SDL_GetWindowID");
+    int32_t ev[14] = { 0x400, 0, (int32_t)wid(win), 0, (int32_t)g_botones, g_psx, g_psy, g_psx - ux, g_psy - uy };   /* SDL_MOUSEMOTION */
+    ux = g_psx; uy = g_psy; push(ev);
+}
+
 /* ---------------- llamada del juego a una funcion nativa ---------------- */
 static uint64_t call_native_with(uint64_t target, X64_P) {
     struct nblk b;
@@ -246,16 +317,25 @@ static uint64_t call_native_with(uint64_t target, X64_P) {
     b.gpr[0] = rcx; b.gpr[1] = rdx; b.gpr[2] = r8; b.gpr[3] = r9;
     { double xa[4] = { xa0, xa1, xa2, xa3 }; for (int i = 0; i < 4; i++) { memcpy(&b.x[i].u64[0], &xa[i], 8); b.x[i].u64[1] = 0; } }
     for (int i = 0; i < 16; i++) b.stk[i] = M64(rsp + 0x28 + 8 * i);
-    b.target = target; contar_nativa(target);
+    b.target = target; contar_llamador(target, M64(rsp));
     if (!g_swap) resolver_swap();
     if (target == g_swap && g_swap) antes_de_swap(rcx);
     uint64_t cs[8]; memcpy(cs, g_cs, sizeof cs);       /* el nativo conserva los registros del juego */
     uint64_t save = t_gsp; t_gsp = rsp;
-    nb_call_native(&b);
+    if (!ventana_antes(target, &b)) nb_call_native(&b);
+    ventana_despues(target, &b);
     t_gsp = save;
-    if (target == g_swap && g_swap) despues_de_swap();
-    if (g_paseando && target && (target == g_mouse1 || target == g_mouse2)) { if (rcx) M32(rcx) = g_psx; if (rdx) M32(rdx) = g_psy; }
-    if (g_botones && (target == g_mouse1 || target == g_mouse2 || target == g_mouse3) && target) b.ret |= g_botones;
+    if (target == g_swap && g_swap) { despues_de_swap(); mover_raton(rcx); }
+    if (target == g_poll && g_poll && (uint32_t)b.ret && rcx && M32(rcx) == 0x200) {      /* SDL_WINDOWEVENT */
+        int ev = M8(rcx + 12);
+        bench_log("[sdl] evento de ventana %d%s\n", ev, ev == 7 || ev == 13 ? " (oculto al juego)" : "");
+        if (ev == 7 || ev == 13) M8(rcx + 12) = 0;        /* MINIMIZED, FOCUS_LOST: el juego sigue creyendose activo */
+    }
+    if (target && (target == g_mouse1 || target == g_mouse2)) {      /* raton del guion, nunca el del usuario */
+        int wx = 0, wy = 0; if (target == g_mouse2 && g_win && w_getpos) w_getpos(g_win, &wx, &wy);
+        if (rcx) M32(rcx) = (uint32_t)(g_psx + wx); if (rdx) M32(rdx) = (uint32_t)(g_psy + wy);
+        b.ret = g_botones;
+    }
     memcpy(g_cs, cs, sizeof cs);
     g_x[0] = b.x[0];
     return b.ret;
@@ -335,6 +415,7 @@ static uint64_t o_SetUnhandledExceptionFilter(X64_P) {
     bench_log("[veh] SetUnhandledExceptionFilter rva 0x%llX\n", (unsigned long long)(INIMG(rcx) ? rcx - g_img : rcx));
     return call_native_with(real_of("SetUnhandledExceptionFilter"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
+static volatile LONG g_npar, g_hist[8], g_parmax; static int sin_susp(void);
 static DWORD WINAPI vigia(void *p) {
     (void)p;
     for (int vuelta = 1;; vuelta++) {
@@ -350,7 +431,10 @@ static DWORD WINAPI vigia(void *p) {
             struct x64_traza *a = &h->tr[(n - 1) & 63], *b = &h->tr[(n - 2) & 63], *c = &h->tr[(n - 3) & 63];
             bench_log("    hilo %5lu: %10u entradas (+%u) ultimas rva 0x%X 0x%X 0x%X\n", h->tid, n, d, a->rva, b->rva, c->rva);
         }
-        top_nativas();
+        { extern volatile uint32_t x64_n_catch, x64_n_marcos; bench_log("    excepciones de .NET capturadas: %u; entradas en funciones con catch: %u\n", x64_n_catch, x64_n_marcos); }
+        bench_log("    paradas del GC: %ld, max %ld us; <50:%ld <100:%ld <250:%ld <500:%ld <1ms:%ld <5ms:%ld <20ms:%ld mas:%ld%s\n", g_npar, g_parmax,
+                  g_hist[0], g_hist[1], g_hist[2], g_hist[3], g_hist[4], g_hist[5], g_hist[6], g_hist[7], sin_susp() ? " (sin SuspendThread)" : "");
+        top_nativas(); inventario_volcar();
         if (g_log) fflush(g_log);
     }
     return 0;
@@ -370,6 +454,40 @@ static uint64_t o_LoadLibraryA(X64_P) {
     bench_log("[dll] LoadLibraryA \"%s\" -> %p\n", (char *)HP(rcx), (void *)r);
     return r;
 }
+static uint64_t o_GetProcAddress(X64_P) {
+    uint64_t r = call_native_with(real_of("GetProcAddress"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
+    if (r && rdx >> 16) {
+        char m[MAX_PATH] = "?"; GetModuleFileNameA((HMODULE)HP(rcx), m, sizeof m); char *q = strrchr(m, '\\');
+        simbolo_pedido(r, q ? q + 1 : m, (const char *)HP(rdx), 'G');
+    }
+    return r;
+}
+/* parada de hilos para el GC (fase 4d). El runtime llama a FlushProcessWriteBuffers una vez por parada y despues insiste con
+   SuspendThread/SwitchToThread hasta que todos estan en un punto seguro. La espera se mide hasta la siguiente llamada nativa
+   de otro tipo del hilo que para (cota superior). CARRION_SINSUSP=1: SuspendThread falla siempre, como en la Vita. */
+static uint64_t p_flush, p_susp, p_resume, p_getctx, p_switch, p_sleep, p_glerr;
+static __thread LARGE_INTEGER t_para; static volatile LONG g_npar, g_hist[8], g_parmax;
+static int sin_susp(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_SINSUSP", b, sizeof b) && b[0] == '1'; } return v; }
+static uint64_t o_SuspendThread(X64_P) {
+    if (sin_susp()) { SetLastError(ERROR_ACCESS_DENIED); return 0xFFFFFFFFu; }
+    return call_native_with(real_of("SuspendThread"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
+}
+static void medir_parada(uint64_t a) {
+    if (!p_flush) {
+        HMODULE k = GetModuleHandleA("kernel32.dll");
+        p_susp = (uint64_t)GetProcAddress(k, "SuspendThread"); p_resume = (uint64_t)GetProcAddress(k, "ResumeThread");
+        p_getctx = (uint64_t)GetProcAddress(k, "GetThreadContext"); p_switch = (uint64_t)GetProcAddress(k, "SwitchToThread");
+        p_sleep = (uint64_t)GetProcAddress(k, "Sleep"); p_glerr = (uint64_t)GetProcAddress(k, "GetLastError");
+        p_flush = (uint64_t)GetProcAddress(k, "FlushProcessWriteBuffers");
+    }
+    if (a == p_flush) { QueryPerformanceCounter(&t_para); return; }
+    if (!t_para.QuadPart || a == p_susp || a == p_resume || a == p_getctx || a == p_switch || a == p_sleep || a == p_glerr) return;
+    LARGE_INTEGER n, f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f);
+    LONG us = (LONG)((n.QuadPart - t_para.QuadPart) * 1000000 / f.QuadPart); t_para.QuadPart = 0;
+    InterlockedIncrement(&g_npar); if (us > g_parmax) g_parmax = us;
+    int c = us < 50 ? 0 : us < 100 ? 1 : us < 250 ? 2 : us < 500 ? 3 : us < 1000 ? 4 : us < 5000 ? 5 : us < 20000 ? 6 : 7;
+    InterlockedIncrement(&g_hist[c]);
+}
 static WCHAR *g_cmdw; static char *g_cmda;   /* linea de comandos que ve el juego: "Carrion.exe" args */
 static uint64_t o_GetCommandLineW(X64_P) { return (uint64_t)g_cmdw; }
 static uint64_t o_GetCommandLineA(X64_P) { return (uint64_t)g_cmda; }
@@ -377,7 +495,7 @@ static uint64_t o_GetCommandLineA(X64_P) { return (uint64_t)g_cmda; }
 static const struct { const char *name; xfn fn; } OVR_TAB[] = {
     { "IsProcessorFeaturePresent", o_IsProcessorFeaturePresent }, { "AddVectoredExceptionHandler", o_AddVectoredExceptionHandler },
     { "SetUnhandledExceptionFilter", o_SetUnhandledExceptionFilter },
-    { "LoadLibraryExW", o_LoadLibraryExW }, { "LoadLibraryW", o_LoadLibraryW }, { "LoadLibraryA", o_LoadLibraryA }, { "GetCommandLineW", o_GetCommandLineW }, { "GetCommandLineA", o_GetCommandLineA },
+    { "GetProcAddress", o_GetProcAddress }, { "SuspendThread", o_SuspendThread }, { "LoadLibraryExW", o_LoadLibraryExW }, { "LoadLibraryW", o_LoadLibraryW }, { "LoadLibraryA", o_LoadLibraryA }, { "GetCommandLineW", o_GetCommandLineW }, { "GetCommandLineA", o_GetCommandLineA },
     { "GetModuleHandleW", o_GetModuleHandleW }, { "GetModuleHandleExW", o_GetModuleHandleExW },
     { "GetModuleFileNameW", o_GetModuleFileNameW }, { "RtlPcToFileHeader", o_RtlPcToFileHeader },
     { "RtlCaptureContext", o_RtlCaptureContext }, { "CreateThread", o_CreateThread },
@@ -388,6 +506,7 @@ static uint64_t real_of(const char *name) {
 }
 
 xfn x64_dispatch_native(uint64_t a) {
+    contar_nativa(a); medir_parada(a);
     for (int i = 0; i < g_novr; i++) if (g_ovr[i].addr == a) return g_ovr[i].fn;
     t_ntarget = a;
     return call_native;
@@ -493,6 +612,7 @@ int wmain(int argc, WCHAR **argv) {
     WCHAR dir[MAX_PATH]; wcscpy(dir, g_exe_path); *wcsrchr(dir, L'\\') = 0;
     SetDllDirectoryW(dir); SetCurrentDirectoryW(dir);
     /* sin esto steam_api relanza el juego original desde Steam */
+    SetEnvironmentVariableA("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");   /* las pruebas no dependen del foco del escritorio */
     SetEnvironmentVariableW(L"SteamAppId", L"953490"); SetEnvironmentVariableW(L"SteamGameId", L"953490");
 
     /* tabla de funciones para RtlVirtualUnwind / RtlLookupFunctionEntry sobre direcciones del juego */
@@ -511,7 +631,7 @@ int wmain(int argc, WCHAR **argv) {
             const char *nm = (*th >> 63) ? NULL : (const char *)(IMG + (uint32_t)*th + 2);
             FARPROC p = nm ? GetProcAddress(h, nm) : GetProcAddress(h, (LPCSTR)(uintptr_t)(*th & 0xFFFF));
             if (!p) { bench_log("[error] falta %s!%s\n", dll, nm ? nm : "#ordinal"); return 2; }
-            *iat = (uint64_t)p; nimp++;
+            *iat = (uint64_t)p; nimp++; if (nm) simbolo_pedido((uint64_t)p, dll, nm, 'I');
             if (nm) for (unsigned k = 0; k < sizeof OVR_TAB / sizeof *OVR_TAB; k++)
                 if (!strcmp(nm, OVR_TAB[k].name)) g_ovr[g_novr++] = (struct ovr){ (uint64_t)p, OVR_TAB[k].fn, OVR_TAB[k].name };
         }

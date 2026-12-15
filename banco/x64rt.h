@@ -54,7 +54,13 @@ extern GADDR g_img;             /* base donde se cargo la imagen */
 extern uint32_t g_img_size;     /* tamano de la imagen en memoria */
 /* Estado de cada hilo del juego: llega a cada funcion traducida como parametro H (en ARM va en r1, que estaba libre:
    rcx de 64 bits empieza en r2). Medido el 15-12 en la Vita: __thread de vitasdk es emulado y TPIDRURO es lento. */
-struct x64_hilo { uint64_t cs[9]; uint64_t ain[3]; X128 x[4]; GADDR teb; };
+struct x64_hilo { uint64_t cs[9]; uint64_t ain[3]; X128 x[4]; GADDR teb; struct x64_catch *cat; uint64_t cat_pc; GSP cat_sp; };
+/* reanudar tras un catch de .NET: las funciones con catch entran por x64_con_catch, que deja un punto de retorno de C;
+   RhpCallCatchFunclet termina en x64_reanudar, que vuelve a ese punto y sigue por la entrada f_<punto de reanudacion> */
+struct x64_marco { uint32_t lo, hi; xfn cuerpo; };
+struct x64_catch { struct x64_catch *prev; const struct x64_marco *m; GSP sp; void *jb[5]; };
+uint64_t x64_con_catch(const struct x64_marco *m, X64_P);
+void x64_reanudar(struct x64_hilo *H, GSP sp, uint64_t pc) __attribute__((noreturn));
 #define g_cs (H->cs)      /* registros conservados, visibles para el GC; [8]: epoca del GC (solo con X64C_EPOCA) */
 #define g_ain (H->ain)    /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
 #define g_x (H->x)        /* xmm0 de salida (los de entrada van como parametros xa0-xa3) */
