@@ -336,6 +336,12 @@ class Fn:
         if cv:
             self.used.update(r for r in ("rax", "r10", "r11") if cv[1] >> RIDX[r] & 1)
             return "".join("g_ain[%d]=%s; " % (k, r) for k, r in enumerate(("rax", "r10", "r11")) if cv[1] >> RIDX[r] & 1)
+        if self.b >= self.pe.managed_start():
+            # codigo del juego: r10/r11 solo llevan algo si esta funcion los escribio antes (despacho de interfaces: r11)
+            # rax: ningun destino indirecto del juego lo lee (CFG va aparte; X64C_AIN_RAX=1 lo vuelve a pasar)
+            rs = (["rax"] if os.environ.get("X64C_AIN_RAX") else []) + [x for x in ("r10", "r11") if x in self.defd]
+            self.used.update(rs)
+            return "".join("g_ain[%d]=%s; " % (("rax", "r10", "r11").index(x), x) for x in rs)
         self.used.update(["rax", "r10", "r11"])
         return "g_ain[0]=rax; g_ain[1]=r10; g_ain[2]=r11; "
 
@@ -371,6 +377,7 @@ class Fn:
         for i in range(len(ins)):
             self.next_addr[ins[i].a] = ins[i + 1].a if i + 1 < len(ins) else IMGBASE + self.e
         body = []
+        self.defd = set()
         for k, i in enumerate(ins):
             try:
                 c = self.tr(i, k)
@@ -381,6 +388,9 @@ class Fn:
                 self.unimpl[i.op + "?"] += 1
                 c = "UNIMPL(0x%X); /* %s %s */" % (i.a, i.op, ",".join(i.args))
             body.append((i.a, c))
+            try: d_ = use_def(self, i)[1]
+            except Exception: d_ = ALL_MASK
+            self.defd.update(x for x in ("r10", "r11") if d_ >> RIDX[x] & 1)
         return body
 
     def xv(self, n, field="f"):
@@ -409,7 +419,11 @@ class Fn:
             if "@CSPILL@" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 # epoca del GC (g_cs[8]): sin GC dentro de la llamada, g_cs vuelve con los mismos valores; solo se relee si cambio
-                if lv: self.need_ep = True
+                # medido en la Vita (banco, 14-12): no compensa en ARM (los valores ya cruzan la llamada en la pila de C): solo con X64C_EPOCA=1
+                if not EPOCA:
+                    c = c.replace("@CSPILL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
+                    c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
+                if lv and EPOCA: self.need_ep = True
                 c = c.replace("@CSPILL@", " ".join(["g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv] + (["ep_=g_cs[8];"] if lv else [])))
                 c = c.replace("@CFILL@", ("if(__builtin_expect(g_cs[8]!=ep_,0)){%s}" % " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv)) if lv else "")
             c = c.replace("@XOUT@", xout).replace("@XIN@", xin)
@@ -1125,6 +1139,7 @@ def intrinsic(pe, b):
     return "uint64_t f_%X(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {  /* %s de la CRT */\n%s\n}" % (b, name, body)
 
 
+EPOCA = bool(os.environ.get("X64C_EPOCA"))
 CONV = {}   # rva del runtime -> (clase, lee, escribe): ver conv_runtime
 
 
