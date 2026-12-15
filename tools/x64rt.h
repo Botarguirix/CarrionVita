@@ -50,7 +50,7 @@ struct x64_ent { uint32_t rva; xfn fn; };
 extern GADDR g_img;             /* base donde se cargo la imagen */
 extern uint32_t g_img_size;     /* tamano de la imagen en memoria */
 extern X64_TLS GADDR g_teb;     /* bloque del hilo (gs:) */
-extern X64_TLS uint64_t g_cs[8];   /* registros conservados, visibles para el GC */
+extern X64_TLS uint64_t g_cs[9];   /* [8]: epoca del GC (sube al entrar en el runtime que puede llegar al GC) */   /* registros conservados, visibles para el GC */
 extern X64_TLS X128 g_x[4];        /* xmm0-3 de entrada / xmm0 de salida */
 extern X64_TLS uint64_t g_ain[3];  /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
 xfn x64_dispatch(uint64_t guest_addr);

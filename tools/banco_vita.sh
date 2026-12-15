@@ -3,7 +3,7 @@
 # Antes: vita_reserva.sh tomar <ip> "Carrion Vita" "banco"; despues: soltar.
 set -u
 A="${1:-$HOME/wsl-agent-momodora41.sh}"; TAG="${2:-$(date +%H%M%S)}"
-VPK=/mnt/d/Proyectos/CarrionVita/work/build_banco/carrionbench.vpk
+VPK="${VPK:-/mnt/d/Proyectos/CarrionVita/work/build_banco/carrionbench.vpk}"
 OUT=/mnt/d/Proyectos/CarrionVita/work/medidas; mkdir -p "$OUT"
 D=ux0:data/carrionbench
 echo "== consola"; $A system snapshot | python3 -c "import json,sys; r=json.load(sys.stdin)['result']; print('ip', r['wifi']['ip_address'], '| modelo', r['model_identity']['name'], '| primer plano', r['foreground']['kind'], r['foreground']['title_id'], '| bateria', r['battery_percent']['value'])"

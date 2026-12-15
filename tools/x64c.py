@@ -66,6 +66,7 @@ class PE:
             s += 40
 
     def managed_start(self):
+        if os.environ.get("X64C_TODO_JUEGO"): return 0     # banco: su codigo se trata como codigo del juego (.managed)
         return self.secs[".managed"][0] if ".managed" in self.secs else 0xFFFFFFFF
 
     def guard_dispatch(self):
@@ -310,6 +311,16 @@ class Fn:
         else:
             fn = None
         self.used.update(["rax", "rcx", "rdx", "r8", "r9", "rsp"])
+        cv = CONV.get(direct_rva) if direct_rva is not None and self.b >= self.pe.managed_start() else None
+        if cv:
+            # ayudante del runtime con convencion conocida (ver conv_runtime): solo lo que lee, y si es hoja no puede haber GC
+            self.used.update(r for r in R64 if (cv[1] | cv[2]) >> RIDX[r] & 1)
+            ain = "".join("g_ain[%d]=%s; " % (k, r) for k, r in enumerate(("rax", "r10", "r11")) if cv[1] >> RIDX[r] & 1)
+            st = " ".join("g_cs[%d]=%s;" % (k, r) for k, r in enumerate(CALLEE) if cv[1] >> RIDX[r] & 1)
+            ld = " ".join("%s=g_cs[%d];" % (r, k) for k, r in enumerate(CALLEE) if cv[2] >> RIDX[r] & 1)
+            if cv[0] == "L":
+                return "M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); %s @XIN@" % (ret, ain, st, fn, ld)
+            return "M64(rsp-8)=%s; %s%s @CSPILL@ @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); @CFILL@ %s @XIN@" % (ret, ain, st, fn, ld)
         ain = self.ain_store(direct_rva)
         # ayudantes del runtime (.text): convenciones propias (RhpByRefAssignRef lee y avanza rsi/rdi): pasar todos
         sp = "@CSPILLALL@" if (direct_rva is not None and direct_rva < self.pe.managed_start()) or self.b < self.pe.managed_start() else "@CSPILL@"
@@ -321,6 +332,10 @@ class Fn:
         """rax/r10/r11 como entradas implicitas: __chkstk (rax), despacho CFG (rax), despacho de interfaces (r11),
         barreras de escritura (conservan rax). Solo hacia el runtime (.text) y en saltos indirectos."""
         if direct_rva is not None and direct_rva >= self.pe.managed_start(): return ""
+        cv = CONV.get(direct_rva) if direct_rva is not None and self.b >= self.pe.managed_start() else None
+        if cv:
+            self.used.update(r for r in ("rax", "r10", "r11") if cv[1] >> RIDX[r] & 1)
+            return "".join("g_ain[%d]=%s; " % (k, r) for k, r in enumerate(("rax", "r10", "r11")) if cv[1] >> RIDX[r] & 1)
         self.used.update(["rax", "r10", "r11"])
         return "g_ain[0]=rax; g_ain[1]=r10; g_ain[2]=r11; "
 
@@ -393,8 +408,10 @@ class Fn:
                 c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
             if "@CSPILL@" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
-                c = c.replace("@CSPILL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
-                c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
+                # epoca del GC (g_cs[8]): sin GC dentro de la llamada, g_cs vuelve con los mismos valores; solo se relee si cambio
+                if lv: self.need_ep = True
+                c = c.replace("@CSPILL@", " ".join(["g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv] + (["ep_=g_cs[8];"] if lv else [])))
+                c = c.replace("@CFILL@", ("if(__builtin_expect(g_cs[8]!=ep_,0)){%s}" % " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv)) if lv else "")
             c = c.replace("@XOUT@", xout).replace("@XIN@", xin)
             nb.append((a_, c.replace("@SPILL@", spill + " " + xout if xout else spill)))
         body = nb
@@ -404,7 +421,9 @@ class Fn:
             if r in ("rax", "r10", "r11") and entry_live >> RIDX[r] & 1 and self.b < self.pe.managed_start(): return "%s=g_ain[%d]" % (r, ("rax", "r10", "r11").index(r))
             return ("%s=0" % r) if entry_live >> RIDX[r] & 1 else r
         if regs: o.append("  uint64_t %s;" % ", ".join(init(r) for r in regs))
-        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);" % self.b)
+        o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);%s%s" % (self.b,
+                 " uint64_t ep_;" if getattr(self, "need_ep", False) else "",
+                 " g_cs[8]++;" if self.b < self.pe.managed_start() and self.b not in CONV else ""))   # runtime que puede llegar al GC
         for ty, md in (("X128", None), ("float", "f32"), ("double", "f64")):
             ns = [n for n in sorted(self.xmm_used) if self.xmode.get(n) == md]
             if ns: o.append("  %s %s;" % (ty, ", ".join(("x%d=%s" % (n, self.xv(n))) if n < 4 else ("x%d" % n) for n in ns)))
@@ -897,6 +916,8 @@ def use_def(fn, i):
     if op == "call":
         g = (1 << RIDX["rax"]) if (a and fn.is_guard(a[0], i)) else 0
         t_ = a[0] if a else ""
+        cv = CONV.get(int(t_, 16) - IMGBASE) if ISADDR(t_) and fn.b >= fn.pe.managed_start() else None
+        if cv: return ARGS_MASK | g | cv[1], CLOB_MASK | cv[2]
         if not ISADDR(t_) or int(t_, 16) - IMGBASE < fn.pe.managed_start():
             g |= sum(1 << RIDX[r] for r in ("rax", "r10", "r11"))
         if (ISADDR(t_) and int(t_, 16) - IMGBASE < fn.pe.managed_start()) or fn.b < fn.pe.managed_start():
@@ -953,10 +974,15 @@ def use_def(fn, i):
     return uses, defs
 
 
-def liveness(fn):
+def liveness(fn, ret_mask=None):
     ins = fn.ins; n = len(ins)
     idx = {x.a: k for k, x in enumerate(ins)}
     ud = [use_def(fn, x) for x in ins]
+    if ret_mask is not None:      # convencion del runtime: ret devuelve rax; saltos de cola directos fuera solo pasan argumentos
+        def fuera(x):
+            t = x.args[0] if x.args else ""
+            return x.op == "jmp" and ISADDR(t) and not (fn.b <= int(t, 16) - IMGBASE < fn.e)
+        ud = [(ret_mask, 0) if x.op == "ret" else ((ARGS_MASK | (1 << RIDX["rax"]), 0) if fuera(x) else u) for x, u in zip(ins, ud)]
     succ = []
     for k, x in enumerate(ins):
         op = x.op; s_ = []
@@ -1099,7 +1125,72 @@ def intrinsic(pe, b):
     return "uint64_t f_%X(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {  /* %s de la CRT */\n%s\n}" % (b, name, body)
 
 
+CONV = {}   # rva del runtime -> (clase, lee, escribe): ver conv_runtime
+
+
+def conv_runtime(pe, dis, funcs, fnset):
+    """Convencion real de cada funcion del runtime (.text): que registros implicitos lee (rax/r10/r11 y conservados)
+    y que conservados cambia. Clase L: hoja (sin call ni saltos fuera, salvo a otras L): no puede llegar al GC.
+    Clase M: solo salta de cola a codigo del juego (.managed) o a L/M: convencion normal + lo que lee.
+    El resto (llamadas, saltos indirectos) sigue con el protocolo completo."""
+    ms = pe.managed_start()
+    rt = [(b, e) for b, e in funcs if b < ms]
+    by = load_dis(dis, rt)
+    info = {}
+    imp = sum(1 << RIDX[r] for r in ("rax", "r10", "r11")) | sum(1 << RIDX[r] for r in CALLEE)
+    for b, e in rt:
+        ins = by.get(b)
+        while ins and (ins[-1].op in ("nop", "int3", "xchg", "data16", "cs") or ins[-1].op.startswith("nop")): ins = ins[:-1]
+        if not ins: continue
+        fn = Fn(pe, b, e, ins, fnset)
+        try: fn.run()
+        except Exception: continue
+        if fn.unimpl: continue
+        lin, _ = liveness(fn, ret_mask=(1 << RIDX["rax"]) | (1 << RIDX["rsp"]))
+        reads = (lin[0] if lin else 0) & imp
+        wr = 0; outs = set(); bad = False
+        for k, x in enumerate(ins):
+            u, d = use_def(fn, x); wr |= d
+            t = x.args[0] if x.args else ""
+            if x.op == "call" or x.op.startswith("ud") or x.op in ("int", "int3", "syscall"): bad = bad or x.op == "call"
+            if x.op == "jmp" or (x.op.startswith("j") and x.op[1:] in CC):
+                if ISADDR(t):
+                    rv = int(t, 16) - IMGBASE
+                    if not (b <= rv < e): outs.add(rv)
+                elif x.a not in fn.sw_targets: bad = True
+        last = ins[-1]
+        if last.op not in ("ret", "jmp", "int3") and not last.op.startswith("ud"): outs.add(e)
+        if bad: continue
+        info[b] = [reads, wr & sum(1 << RIDX[r] for r in CALLEE), outs]
+    cls = {b: ("L" if all(o in info for o in v[2]) else "M") for b, v in info.items()}
+    for _ in range(20):           # punto fijo sobre los saltos de cola entre funciones del runtime
+        ch = False
+        for b, v in info.items():
+            c = cls[b]; rd, wr = v[0], v[1]
+            for o in v[2]:
+                if o >= ms: c = "M" if c != "X" else c; continue
+                if o not in info: c = "X"; break
+                if cls[o] == "X": c = "X"; break
+                if cls[o] == "M" and c == "L": c = "M"
+                rd |= info[o][0]; wr |= info[o][1]
+            if c != cls[b] or rd != v[0] or wr != v[1]: cls[b] = c; v[0] = rd; v[1] = wr; ch = True
+        if not ch: break
+    return {b: (cls[b], v[0], v[1]) for b, v in info.items() if cls[b] != "X"}
+
+
+def load_conv(dis):
+    p = dis + ".conv"
+    if os.path.exists(p):
+        for l in open(p):
+            c, b, rd, wr = l.split(); CONV[int(b, 16)] = (c, int(rd, 16), int(wr, 16))
+
+
 def main():
+    if sys.argv[1] == "--conv":
+        pe = PE(sys.argv[2]); fs, _ = all_funcs(pe, sys.argv[3]); cv = conv_runtime(pe, sys.argv[3], fs, set(b for b, e in fs))
+        with open(sys.argv[3] + ".conv", "w") as f:
+            for b, (c, rd, wr) in sorted(cv.items()): f.write("%s %X %X %X\n" % (c, b, rd, wr))
+        print("convencion del runtime:", collections.Counter(c for c, _, _ in cv.values())); return
     if sys.argv[1] == "--extra":
         pe = PE(sys.argv[2]); fs, n = all_funcs(pe, sys.argv[3]); print("funciones extra sin .pdata:", n); return
     exe, dis, outd = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1108,6 +1199,7 @@ def main():
     maxc = int(sys.argv[5]) if len(sys.argv) > 5 else 1 << 20
     pe = PE(exe)
     funcs, _ = all_funcs(pe, dis)
+    load_conv(dis)
     mva, msz = pe.secs[".managed"][0:2] if ".managed" in pe.secs else (0, 0)
     fnset = set(b for b, e in funcs)
     if sel.startswith("rva:"):

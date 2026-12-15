@@ -8,7 +8,7 @@
 GADDR g_img;
 uint32_t g_img_size;
 X64_TLS GADDR g_teb;
-X64_TLS uint64_t g_cs[8];
+X64_TLS uint64_t g_cs[9];
 X64_TLS X128 g_x[4];
 X64_TLS uint64_t g_ain[3];
 void bench_log(const char *fmt, ...);
