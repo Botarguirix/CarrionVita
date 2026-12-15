@@ -482,12 +482,31 @@ class Fn:
             return "{%s@SPILL@ return %s(rsp,H,rcx,rdx,r8,r9@XA@);}" % (self.ain_store(rva), fn)
         return "{%s@SPILL@ return TAILJMP(%s@XA@);}" % (self.ain_store(None), self.img(a))
 
+    def marco(self):
+        """(bytes que baja rsp en el prologo, rbp - rsp tras el): para lanzar una excepcion desde un fallo (x64_fallo).
+        (0, 0) si la funcion reserva pila variable o no usa rbp como marco."""
+        n = 0; r = None
+        for k, i in enumerate(self.ins):
+            a = i.args
+            if i.op == "push": n += 8
+            elif i.op == "sub" and a[0] == "rsp":
+                if not re.match(r"0x[0-9a-f]+$", a[1]): return (0, 0)
+                n += int(a[1], 16)
+            elif i.op == "lea" and a[0] == "rbp":
+                m = re.match(r"\[rsp(?:\+0x([0-9a-f]+))?\]$", a[1]); r = int(m.group(1) or "0", 16) if m else None; break
+            elif i.op == "mov" and a[0] == "rbp" and a[1] == "rsp": r = 0; break
+            elif k > 16: break
+        if r is None: return (0, 0)
+        for i in self.ins[k + 1:]:
+            if i.op == "sub" and i.args[0] == "rsp": return (0, 0)
+        return (n, r)
+
     def con_catch(self, src):
         """Funcion con bloques catch: el cuerpo pasa a b_X y f_X lo llama con un punto de retorno (x64_con_catch, banco/x64rt.c).
         Por cada punto de reanudacion R se genera f_R: la misma funcion empezando en R. Solo rbp y rsp valen ahi: el JIT de
         .NET Core 3.1 deja en la pila todo lo que cruza un catch."""
         s = src.replace("uint64_t f_%X(X64_P) {" % self.b, "static uint64_t b_%X(X64_P) {" % self.b, 1)
-        out = [s, "static const struct x64_marco m_%X = {0x%Xu, 0x%Xu, b_%X};" % (self.b, self.b, self.e, self.b),
+        out = [s, "static const struct x64_marco m_%X = {0x%Xu, 0x%Xu, b_%X, %d, %d};" % ((self.b, self.b, self.e, self.b) + self.marco()),
                "uint64_t f_%X(X64_P) { return x64_con_catch(&m_%X, rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3); }" % (self.b, self.b)]
         for r in CATCH[self.b]:
             g = Fn(self.pe, self.b, self.e, [Ins(IMGBASE + self.b - 1, "jmp 0x%x" % (IMGBASE + r))] + self.ins, self.fnset)

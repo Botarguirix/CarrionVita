@@ -57,9 +57,11 @@ extern uint32_t g_img_size;     /* tamano de la imagen en memoria */
 struct x64_hilo { uint64_t cs[9]; uint64_t ain[3]; X128 x[4]; GADDR teb; struct x64_catch *cat; uint64_t cat_pc; GSP cat_sp; };
 /* reanudar tras un catch de .NET: las funciones con catch entran por x64_con_catch, que deja un punto de retorno de C;
    RhpCallCatchFunclet termina en x64_reanudar, que vuelve a ese punto y sigue por la entrada f_<punto de reanudacion> */
-struct x64_marco { uint32_t lo, hi; xfn cuerpo; };
-struct x64_catch { struct x64_catch *prev; const struct x64_marco *m; GSP sp; void *jb[5]; };
+/* pila: bytes del marco desde rsp de entrada (0: no fijo); rbp: rbp - rsp tras el prologo */
+struct x64_marco { uint32_t lo, hi; xfn cuerpo; uint32_t pila, rbp; };
+struct x64_catch { struct x64_catch *prev; const struct x64_marco *m; GSP sp; void *jb[5]; uint64_t cs[8]; };   /* cs: registros conservados al entrar, para x64_fallo */
 uint64_t x64_con_catch(const struct x64_marco *m, X64_P);
+void x64_fallo(struct x64_hilo *H, uint32_t codigo) __attribute__((noreturn));   /* fallo de memoria o division por cero -> excepcion de .NET */
 void x64_reanudar(struct x64_hilo *H, GSP sp, uint64_t pc) __attribute__((noreturn));
 #define g_cs (H->cs)      /* registros conservados, visibles para el GC; [8]: epoca del GC (solo con X64C_EPOCA) */
 #define g_ain (H->ain)    /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */

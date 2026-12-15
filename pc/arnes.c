@@ -504,8 +504,7 @@ static uint64_t o_SuspendThread(X64_P) {
     if (sin_susp()) { SetLastError(ERROR_ACCESS_DENIED); return 0xFFFFFFFFu; }
     return call_native_with(real_of("SuspendThread"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-/* CARRION_CAPA=1 (fase 4b): las funciones de Windows las da runtime/win32mini.c; siguen reales SDL2, OpenGL, FMOD, steam_api
-   y las de desenrollado (Rtl*, fase 4c). */
+/* CARRION_CAPA=1 (fase 4b): las funciones de Windows las da runtime/win32mini.c; siguen reales SDL2, OpenGL, FMOD y steam_api. */
 static int con_capa(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_CAPA", b, sizeof b) && b[0] == '1'; } return v; }
 struct x64_hilo *anfitrion_hilo(void) { ensure_thread(0); return &t_hilo; }
 uint64_t anfitrion_ejecuta(uint64_t fn, uint64_t arg) {
@@ -588,8 +587,77 @@ static void dump_traza(int n) {
                   (unsigned long long)(INIMG(M64(t->rsp)) ? M64(t->rsp) - g_img : M64(t->rsp)));
     }
 }
+/* CARRION_PRUEBA=desenrollar: RtlVirtualUnwind y RtlLookupFunctionEntry de la capa contra los de Windows, con registros y pila
+   al azar, en las direcciones de vuelta de las llamadas directas de todas las funciones del juego, y dentro de cada prologo. */
+static int prueba_una(uint64_t pc, int *vistos) {
+    static _Alignas(16) uint8_t pila[1 << 20]; static _Alignas(16) CONTEXT a, b; static uint64_t sem = 88172645463325252ull;
+    static uint64_t parg[16]; KNONVOLATILE_CONTEXT_POINTERS pa, pb; DWORD64 base, ea, eb; void *da = NULL, *db = NULL; uint64_t bb = 0;
+    if (!*vistos) for (size_t i = 0; i < sizeof pila / 8; i++) { sem ^= sem << 13; sem ^= sem >> 7; sem ^= sem << 17; ((uint64_t *)pila)[i] = sem; }
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pc, &base, NULL);
+    uint64_t g = w32_resuelve(w32_direccion("RtlLookupFunctionEntry"))(0, &t_hilo, pc, (uint64_t)&bb, 0, 0, 0, 0, 0, 0);
+    (*vistos)++;
+    if (!f || (uint64_t)f->BeginAddress != M32(g) || base != bb) return 1;
+    memset(&a, 0, sizeof a); a.ContextFlags = CONTEXT_FULL;
+    for (int i = 0; i < 16; i++) (&a.Rax)[i] = (uint64_t)pila + 0x8000 + 16 * (i * 37 % 64);       /* cualquier registro puede ser el de marco */
+    a.Rip = pc; b = a; memset(&pa, 0, sizeof pa); memset(&pb, 0, sizeof pb); ea = eb = 0;
+    int tipo = *vistos % 3;                                   /* 0, 1 (excepcion) o 2 (terminacion) */
+    void *ha = RtlVirtualUnwind(tipo, base, pc, f, &a, &da, &ea, &pa);
+    parg[5] = (uint64_t)&b; parg[6] = (uint64_t)&db; parg[7] = (uint64_t)&eb; parg[8] = (uint64_t)&pb;
+    uint64_t hb = w32_resuelve(w32_direccion("RtlVirtualUnwind"))((uint64_t)parg, &t_hilo, tipo, base, pc, (uint64_t)f, 0, 0, 0, 0);
+    int m = (memcmp(&a.Rax, &b.Rax, 17 * 8) != 0) | (memcmp(&a.Xmm0, &b.Xmm0, 256) != 0) << 1 | (ea != eb) << 2 | (memcmp(&pa, &pb, sizeof pa) != 0) << 3 | ((uint64_t)ha != hb) << 4 | (ha && da != db) << 5;
+    return m ? m << 1 : 0;
+}
+static void prueba_desenrollar(void) {
+    uint64_t d = g_img + M32(g_img + 0x3C) + 24 + 112 + 24, t = g_img + M32(d); uint32_t n = M32(d + 4) / 12; int vis = 0, mal = 0, pro = 0, malp = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t b = M32(t + 12ull * i), e = M32(t + 12ull * i + 4), u = M32(t + 12ull * i + 8) & ~3u; int r;
+        for (uint32_t p = b; p + 5 < e; p++) if (M8(g_img + p) == 0xE8) {
+            uint32_t q = p + 5 + M32(g_img + p + 1); uint64_t z = q < g_img_size ? (uint64_t)RtlLookupFunctionEntry(g_img + q, &(DWORD64){0}, NULL) : 0;
+            if (!z || M32(z) != q) continue;                  /* no es una llamada */
+            if ((r = prueba_una(g_img + p + 5, &vis))) { if (mal++ < 20 || r != 0x20) bench_log("[prueba] DISTINTO (0x%X) en rva 0x%X, funcion 0x%X, info 0x%X\n", r, p + 5, b, u); }
+        }
+        uint32_t np = M8(g_img + u + 1); if (np >= e - b) np = e - b - 1;
+        for (uint32_t k = 0; k < M8(g_img + u + 2) && k < 6 && np; k++) {
+            uint32_t o = M8(g_img + u + 4 + 2 * k); if (o > np) continue;
+            pro++; if ((r = prueba_una(g_img + b + o, &vis))) { if (malp++ < 8) bench_log("[prueba] prologo DISTINTO (0x%X) en rva 0x%X+%u\n", r, b, o); }
+        }
+    }
+    bench_log("[prueba] desenrollado: %u funciones, %d casos; tras llamada: %d distintos; en prologo: %d casos, %d distintos\n", n, vis, mal, pro, malp);
+}
+/* CARRION_INYECTA=rvaF:T[:veces]: la proxima vez que se entre en la funcion F del juego, T=0 simula una referencia nula, T=1 una
+   division por cero y otro valor salta a la funcion T (por ejemplo, una que lanza una excepcion). T=FFFF: solo avisa.
+   Se admiten varias con ','. */
+static struct iny { uint8_t *p, v; uint32_t f, t; int n; } g_iny[128]; static int g_niny;
+static void iny_byte(struct iny *i, uint8_t b) { DWORD v; VirtualProtect(i->p, 1, PAGE_EXECUTE_READWRITE, &v); *i->p = b; FlushInstructionCache(GetCurrentProcess(), i->p, 1); }
+static void iny_prepara(void) {
+    static char b[4096]; if (!GetEnvironmentVariableA("CARRION_INYECTA", b, sizeof b)) return;
+    for (char *q = strtok(b, ","); q && g_niny < 128; q = strtok(NULL, ",")) {
+        struct iny *i = &g_iny[g_niny]; i->n = 0; if (sscanf(q, "%x:%x:%d", &i->f, &i->t, &i->n) < 2) continue;
+        i->p = (uint8_t *)x64_dispatch(g_img + i->f); i->v = *i->p; iny_byte(i, 0xCC); g_niny++;      /* n: entradas que se dejan pasar */
+        if (i->t != 0xFFFF) bench_log("[inyecta] en rva 0x%X: %X, tras %d entradas\n", i->f, i->t, i->n);
+    }
+}
+static void a_fallo(CONTEXT *c, uint32_t cod) {
+    c->Rip = (DWORD64)x64_fallo; c->Rcx = (DWORD64)&t_hilo; c->Rdx = cod; c->Rsp = ((c->Rsp - 256) & ~15ull) - 8 - 32;
+}
+static __thread struct iny *t_paso;
+static int iny_veh(EXCEPTION_RECORD *r, CONTEXT *c) {
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_paso) { iny_byte(t_paso, 0xCC); t_paso = NULL; return 1; }
+    if (r->ExceptionCode != EXCEPTION_BREAKPOINT) return 0;
+    for (int k = 0; k < g_niny; k++) if (r->ExceptionAddress == g_iny[k].p) {
+        struct iny *i = &g_iny[k]; iny_byte(i, i->v); c->Rip = (DWORD64)i->p;
+        if (i->n-- > 0) { t_paso = i; c->EFlags |= 0x100; return 1; }
+        bench_log("[inyecta] entra en 0x%X, vuelta rva 0x%llX: %X\n", i->f, (unsigned long long)(M64(c->Rcx) - g_img), i->t);
+        if (i->f == 0x9A7FE0) bench_log("[inyecta]   delegado rva 0x%llX\n", (unsigned long long)(M64(M64(c->R8 + 8) + 0x20) - g_img));   /* tarea con try del juego */
+        if (i->t == 0xFFFF) return 1;
+        if (i->t > 1) c->Rip = (DWORD64)x64_dispatch(g_img + i->t); else a_fallo(c, i->t ? 0xC0000094u : 0);
+        return 1;
+    }
+    return 0;
+}
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *r = ep->ExceptionRecord; CONTEXT *c = ep->ContextRecord;
+    if (g_niny && iny_veh(r, c)) return EXCEPTION_CONTINUE_EXECUTION;
     {   /* traza cruda, por si el registro normal falla */
         char t[160]; DWORD w;
         int n = wsprintfA(t, "[veh] codigo %08lX rip %p hilo %lu\r\n", r->ExceptionCode, r->ExceptionAddress, GetCurrentThreadId());
@@ -607,6 +675,13 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep) {
               r->NumberParameters >= 2 ? (unsigned long long)r->ExceptionInformation[1] : 0ull, GetCurrentThreadId());
     bench_log("    pila del juego en la ultima llamada nativa: 0x%llX\n", (unsigned long long)t_gsp);
     dump_traza(24);
+    {   /* referencia nula o division por cero dentro del propio arnes.exe (el codigo traducido): excepcion de .NET */
+        HMODULE m = NULL; int nulo = r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[1] < 0x10000;
+        GetModuleHandleExW(6, (LPCWSTR)r->ExceptionAddress, &m);
+        if (m == GetModuleHandleW(NULL) && t_hilo.cat && (nulo || r->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO)) {
+            a_fallo(c, nulo ? 0 : 0xC0000094u); return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     if (0 && t_stack) {   /* rsp del juego: el valor mas bajo dentro de su pila entre registros y pila nativa */
         uint64_t lo = (uint64_t)t_stack, hi = lo + GSTACK, best = hi;
         uint64_t regs[] = { c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15 };
@@ -681,8 +756,7 @@ int wmain(int argc, WCHAR **argv) {
             const char *nm = (*th >> 63) ? NULL : (const char *)(IMG + (uint32_t)*th + 2);
             FARPROC p = nm ? GetProcAddress(h, nm) : GetProcAddress(h, (LPCSTR)(uintptr_t)(*th & 0xFFFF));
             if (!p) { bench_log("[error] falta %s!%s\n", dll, nm ? nm : "#ordinal"); return 2; }
-            if (con_capa() && nm && strcmp(nm, "RtlVirtualUnwind") && strcmp(nm, "RtlLookupFunctionEntry") && strcmp(nm, "RtlCaptureContext") &&
-                strcmp(nm, "RtlUnwindEx") && strcmp(nm, "RaiseException")) {
+            if (con_capa() && nm) {
                 uint64_t a = w32_direccion(nm); *iat = a ? a : w32_direccion_falta(nm); nimp++; ncapa += a != 0; nfalta += !a; continue;
             }
             *iat = (uint64_t)p; nimp++; if (nm) simbolo_pedido((uint64_t)p, dll, nm, 'I');
@@ -693,7 +767,7 @@ int wmain(int argc, WCHAR **argv) {
     bench_log("[arnes] imagen en 0x%llX, %d importaciones (%d emuladas), %u funciones traducidas\n",
               (unsigned long long)g_img, nimp, g_novr, x64_table_n);
 
-    if (con_capa()) bench_log("[arnes] capa propia: %d importaciones, %d sin hacer, %d de Windows (desenrollado)\n", ncapa, nfalta, nimp - ncapa - nfalta);
+    if (con_capa()) bench_log("[arnes] capa propia: %d importaciones, %d sin hacer, %d de Windows\n", ncapa, nfalta, nimp - ncapa - nfalta);
     /* Ajustes del GC (GCConfig de CoreRT): el runtime solo los toca si la configuracion los da, asi que basta escribirlos antes.
        CARRION_GCSEG: GCSegmentSize en MiB (potencia de 2, minimo 4; con la capa, 16 si no se dice otra cosa); los objetos grandes usan la mitad. */
     { char b[16] = "16"; if (GetEnvironmentVariableA("CARRION_GCSEG", b, sizeof b) || con_capa()) { M64(g_img + 0x1BBA838) = (uint64_t)atoi(b) << 20; bench_log("[arnes] segmentos del GC de %s MiB\n", b); } }
@@ -706,7 +780,8 @@ int wmain(int argc, WCHAR **argv) {
         tls_cbs = td->AddressOfCallBacks ? (uint64_t *)HP(td->AddressOfCallBacks) : NULL;
         bench_log("[arnes] TLS: %zu + %zu bytes\n", tls_raw, tls_zero);
     }
-    AddVectoredExceptionHandler(1, veh);
+    { char b[32]; if (con_capa() && GetEnvironmentVariableA("CARRION_PRUEBA", b, sizeof b) && !strcmp(b, "desenrollar")) { ensure_thread(0); prueba_desenrollar(); return 0; } }
+    AddVectoredExceptionHandler(1, veh); iny_prepara();
     ensure_thread(1);
     run_tls_callbacks(DLL_PROCESS_ATTACH);
 

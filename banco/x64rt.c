@@ -37,7 +37,7 @@ __attribute__((noinline)) uint64_t x64_con_catch(const struct x64_marco *m, X64_
 #ifdef X64_TRAZA
     __atomic_add_fetch(&x64_n_marcos, 1, __ATOMIC_RELAXED);
 #endif
-    c.prev = H->cat; c.m = m; c.sp = rsp; H->cat = &c;
+    c.prev = H->cat; c.m = m; c.sp = rsp; memcpy(c.cs, H->cs, sizeof c.cs); H->cat = &c;
     if (__builtin_setjmp(c.jb) == 0) r = m->cuerpo(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
     else { struct x64_hilo *k = h; r = x64_dispatch(k->cat_pc)(k->cat_sp, k, 0, 0, 0, 0, 0, 0, 0, 0); }
     h->cat = c.prev;
@@ -53,6 +53,21 @@ void x64_reanudar(struct x64_hilo *H, GSP sp, uint64_t pc) {
     __atomic_add_fetch(&x64_n_catch, 1, __ATOMIC_RELAXED);
     H->cat = c; H->cat_pc = pc; H->cat_sp = sp;
     x64_salta_a(c); __builtin_unreachable();
+}
+/* Un fallo del procesador en codigo del juego (referencia nula, division por cero) pasa a ser una excepcion de .NET. El
+   codigo C no sabe en que instruccion x64 estaba, asi que se lanza desde la funcion con catch mas cercana, en su ultima
+   llamada: M64(rsp-8) de su marco, que sigue en la pila. RhpThrowHwEx hace el resto, como con un fallo real.
+   Limites: no se ejecutan los finally de funciones intermedias sin catch, y un fallo dentro de un bloque catch es fatal. */
+#define RHP_THROW_HW 0x35380u
+/* codigo: 0 referencia nula (asi lo espera .NET), 0xC0000094 division por cero */
+__attribute__((noinline)) void x64_fallo(struct x64_hilo *H, uint32_t codigo) {
+    struct x64_catch *c = H->cat; uint64_t pc = 0; GSP sp = 0;
+    if (c && c->m->pila) { sp = c->sp - c->m->pila; pc = M64(sp - 8) - 1 - g_img; }
+    if (pc < (c ? c->m->lo : 1) || pc >= (c ? c->m->hi : 0)) { bench_log("[error] fallo 0x%X sin catch utilizable (marco 0x%X)\n", codigo, c ? c->m->lo : 0); bench_fatal(); }
+    bench_log("[aviso] fallo 0x%X convertido en excepcion de .NET: marco 0x%X, rva 0x%X\n", codigo, c->m->lo, (uint32_t)pc);
+    memcpy(H->cs, c->cs, sizeof c->cs); H->cs[1] = sp + c->m->rbp;
+    x64_dispatch((uint64_t)g_img + RHP_THROW_HW)(sp, H, codigo, g_img + pc, 0, 0, 0, 0, 0, 0);
+    bench_fatal(); __builtin_unreachable();
 }
 __attribute__((weak)) void x64_unimpl(uint32_t a) { bench_log("[error] instruccion sin traducir en 0x%X\n", a); bench_fatal(); }
 __attribute__((weak)) void x64_trap(uint32_t a) { bench_log("[error] int3 en 0x%X\n", a); bench_fatal(); }

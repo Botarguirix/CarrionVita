@@ -7,7 +7,7 @@ Leyenda: ✅ medido · ⚠️ estimación o sin probar · 🖥️ solo en el PC.
 |---|---|---|
 | 4a | Inventario de las funciones de Windows que llama el juego | Lista cerrada con el número de llamadas de cada una |
 | 4b | Capa propia `win32mini.c` sobre una interfaz `os_*` pequeña, probada en el arnés (SDL, OpenGL y FMOD siguen siendo los reales) | ✅ 🖥️ Menú y 2 niveles sin `kernel32` real |
-| 4c | Excepciones y desenrollado de pila sin `ntdll` | Excepciones capturadas y sin capturar, sin `Rtl*` de Windows |
+| 4c | Excepciones y desenrollado de pila sin `ntdll` | ✅ 🖥️ Excepciones capturadas y sin capturar, sin `Rtl*` de Windows |
 | 4d | Recolector de basura (GC) sin suspender hilos | 10 min en jungle con 12 hilos sin fallos, con el coste medido |
 | 4e | Hilos a presión: 385 instrucciones `lock`, eventos, semáforos | Prueba de estrés limpia |
 | 4f | La capa en la Vita sobre `sceKernel*` | Primer arranque sin gráficos hasta iniciar SDL |
@@ -38,7 +38,7 @@ Otras DLL que habrá que sustituir: SDL2 (25 000–48 000 llamadas), FMOD Studio
 ## 4b · Capa propia ✅ 🖥️
 `runtime/win32mini.c` da las funciones de Windows que usa el juego y se apoya solo en `runtime/os.h`. En el PC lo implementa `os_windows.c`; para la Vita habrá que escribir otro (4f). Se activa con `CARRION_CAPA=1`.
 
-De las 143 importaciones, la capa resuelve 118. Otras 20 no están hechas y el juego no las ha llamado en estas pruebas. **5 siguen siendo las de Windows:** `RtlVirtualUnwind`, `RtlLookupFunctionEntry`, `RtlCaptureContext`, `RtlUnwindEx` y `RaiseException` (4c). SDL, OpenGL, FMOD y `steam_api` también son los reales.
+De las 143 importaciones, la capa resuelve 123 (las 5 de desenrollado llegaron en 4c). Otras 20 no están hechas y el juego no las ha llamado en estas pruebas. SDL, OpenGL, FMOD y `steam_api` son los reales.
 
 | Prueba (60 fps, 4 núcleos declarados, 256 MiB declarados) | Duración | Errores | Parada máxima del GC | Memoria del GC: máximo reservado / entregado |
 |---|---|---|---|---|
@@ -50,11 +50,12 @@ De las 143 importaciones, la capa resuelve 118. Otras 20 no están hechas y el j
 - **[RAM-bound] El overworld mantiene unos 200 MiB de objetos.** Bajar la RAM declarada a 128 MiB casi no cambia nada (máximo 210). `CARRION_MONTON=1` los cuenta por tipo: unos 90 MiB son 43.776 grupos iguales (350.208 objetos pequeños de dos tipos y sus arrays) y 48 MiB son arrays de bytes. Con ~60 MiB de código quedan ~120 de los 381 MiB para FMOD, SDL, pilas y lo demás. Los bancos de sonido ocupan 94 MiB en disco. **Hay que recortarlo** (fases 5 y 6).
 - Al cargar se piden y se liberan dos bloques de 56 y 48 MiB. Por tamaño encajan con los dos bancos de FMOD (50,2 y 44,1 MiB), sin confirmar. En la Vita convendría leerlos por partes.
 
-**Sin probar:** guardar y cargar partida con la capa (la búsqueda de archivos no está hecha), y el código x64 que el runtime genera al arrancar (32 KiB de saltos), que en la Vita habrá que emular. `win32mini.c` compila para ARM (32 KiB), pero no se ha ejecutado allí.
+**Sin probar:** guardar y cargar una partida con la capa («Load game» abre y muestra las ranuras vacías, y «New game» llega a la primera pantalla), y el código x64 que el runtime genera al arrancar (32 KiB de saltos), que en la Vita habrá que emular. `win32mini.c` compila para ARM (32 KiB), pero no se ha ejecutado allí.
 
 Para repetirlo: `pc/probar_capa.ps1 -Nivel overworld -Segundos 90` (`-SinCapa` usa el Windows real).
 
-## 4c · Reanudar tras un `catch` ✅ 🖥️
+## 4c · Excepciones ✅ 🖥️
+### Reanudar tras un `catch`
 **Fallo encontrado:** en jungle, al minuto, el juego buscó `checkpoint_0` (no existe al entrar con `-level`), lanzó una excepción y la capturó. El arnés se cerraba con «despacho sin destino: rva 0x9A801B». El lanzamiento, la búsqueda y el bloque `catch` ya funcionaban traducidos; faltaba volver a mitad de la función que captura.
 
 **Arreglo:**
@@ -65,11 +66,30 @@ Para repetirlo: `pc/probar_capa.ps1 -Nivel overworld -Segundos 90` (`-SinCapa` u
 **Resultado:** con el mismo recorrido, el juego muestra su propio mensaje de error, vuelve al menú y sigue a 60 fps hasta el final de la prueba. Es **una** excepción en una ejecución.
 **Coste:** unas 13 entradas por frame en overworld. En ARM compila y ocupa ⚠️ +1,3 MiB (muestra de 11 archivos): de 58,4 a unos 59,7 MiB, al límite del presupuesto de 60.
 
-**Falta:**
-- desenrollado propio en lugar de `RtlVirtualUnwind`;
-- referencias nulas: en x64 llegan como fallo de memoria y el runtime las convierte en excepción; sin probar;
-- excepciones anidadas y relanzadas, y abortar hilos: sin probar;
-- ejecutar `__builtin_setjmp` en la Vita.
+### Desenrollado propio
+El runtime de .NET solo necesita `RtlVirtualUnwind`. `RtlUnwindEx` y `RaiseException` son de las excepciones de C++ del runtime (falta de memoria) y de rutas de cierre: en la capa registran el error y cierran.
+
+`CARRION_PRUEBA=desenrollar` compara la versión de la capa con la de Windows en las 86.807 funciones del ejecutable, con registros y pila al azar: **492.315 casos, 34 distintos, ninguno relevante**. 31 devuelven el manejador justo antes de un epílogo, dato que el juego no usa; 2 solo cambian registros volátiles; 1 es una dirección a mitad de instrucción.
+
+### Referencias nulas y divisiones por cero
+En x64 son fallos del procesador. `x64_fallo` (`banco/x64rt.c`) los convierte en excepción desde la función con `catch` más cercana, por la última llamada que hizo, y entrega el resto a `RhpThrowHwEx` del juego. Sirve para 10.488 de las 10.504 funciones con `catch`.
+
+El juego no ha provocado ninguno por sí solo en las pruebas. `CARRION_INYECTA=rva:T` los fuerza:
+
+| Prueba | Resultado |
+|---|---|
+| Referencia nula dentro de un `try` (jungle) | «Object reference not set to an instance of an object.», vuelve al menú y sigue a 63 fps |
+| División por cero en el mismo sitio | «Attempted to divide by zero.», igual |
+| Excepción relanzada (`throw;`) sin captura | Misma secuencia que con Windows; el juego se cierra |
+| Excepción nueva dentro de un `catch`, sin captura | Misma secuencia y mismo código de salida que con Windows (`0x6115EB84`) |
+
+**Límites conocidos:**
+- No se ejecutan los `finally` de funciones intermedias que no tengan `catch`.
+- Un fallo del procesador dentro de un bloque `catch` no está resuelto ni probado.
+- Si la propia función con `catch` es la que falla, la posición es la de su última llamada, no la exacta.
+- Una excepción relanzada o anidada que después se capture, y abortar hilos: sin probar.
+
+**En la Vita (4f):** los fallos de memoria necesitan un manejador del sistema y la división por cero, que en ARM no produce fallo, pasar por `__aeabi_idiv0`/`__aeabi_ldiv0`. Tampoco se ha ejecutado allí `__builtin_setjmp`.
 
 ## 4d · El GC no necesita suspender hilos ✅ 🖥️
 El runtime activa un aviso global (`0x1BB9350`) y cada hilo se detiene solo al volver de una llamada o en un punto de control. `SuspendThread` únicamente acelera la espera y se usa en una sola función (`0x418B0`). Con `CARRION_SINSUSP=1` el arnés hace que falle siempre, como pasaría en la Vita:

@@ -611,6 +611,71 @@ W(TerminateProcess) { bench_log("[capa] TerminateProcess(%u)\n", U32(rdx)); os_f
 W(RaiseFailFastException) { bench_log("[error] RaiseFailFastException codigo 0x%X desde rva 0x%llX\n", rcx ? M32(rcx) : 0, (unsigned long long)(M64(rsp) - g_img)); bench_fatal(); return 0; }
 W(RtlPcToFileHeader) { uint64_t b = rcx - g_img < g_img_size ? g_img : 0; M64(rdx) = b; return b; }
 
+/* ---------------- desenrollado (fase 4c) ----------------
+   El recorrido de la pila de .NET solo necesita RtlVirtualUnwind sobre direcciones que siguen a una llamada: por eso no se
+   tratan los epilogos. Las demas funciones solo se usan al cerrar por error o en las excepciones de C++ del runtime (sin memoria). */
+#define CTX_R(n) M64(ctx + 0x78 + 8 * (n))          /* rax rcx rdx rbx rsp rbp rsi rdi r8..r15 */
+#define CTX_RIP  M64(ctx + 0xF8)
+#define CTX_X(n) MV(ctx + 0x1A0 + 16 * (n))
+static uint64_t pdata(uint32_t *n) { uint64_t d = g_img + M32(g_img + 0x3C) + 24 + 112 + 8 * 3; *n = M32(d + 4) / 12; return g_img + M32(d); }
+W(RtlLookupFunctionEntry) {      /* pc, &base, historia */
+    uint32_t n, rva = (uint32_t)(rcx - g_img); if (rcx - g_img >= g_img_size) { if (rdx) M64(rdx) = 0; return 0; }
+    uint64_t t = pdata(&n); uint32_t lo = 0, hi = n;
+    if (rdx) M64(rdx) = g_img;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; if (M32(t + 12ull * m + 4) <= rva) lo = m + 1; else hi = m; }
+    return lo < n && M32(t + 12ull * lo) <= rva ? t + 12ull * lo : 0;
+}
+W(RtlVirtualUnwind) {            /* tipo, base, pc, entrada, contexto, &datos, &marco, punteros */
+    uint64_t base = rdx, ent = r9, ctx = ARG(5), dat = ARG(6), est = ARG(7), ptr = ARG(8); int maquina = 0;
+    uint32_t off = (uint32_t)(r8 - base) - M32(ent); uint64_t u = base + (M32(ent + 8) & ~3u); int primero = 1;
+    for (;;) {
+        uint32_t fl = M8(u) >> 3, pro = M8(u + 1), nc = M8(u + 2), fr = M8(u + 3) & 15, fo = M8(u + 3) >> 4; int todo = !primero || off >= pro;
+        if (primero) {
+            int fija = todo || (fl & 4);
+            for (uint32_t i = 0; fr && !fija && i < nc; i++) if ((M8(u + 5 + 2 * i) & 15) == 3 && M8(u + 4 + 2 * i) <= off) fija = 1;
+            M64(est) = fr && fija ? CTX_R(fr) - 16 * fo : CTX_R(4);
+        }
+        for (uint32_t i = 0; i < nc;) {
+            uint64_t c = u + 4 + 2 * i; uint32_t op = M8(c + 1) & 15, x = M8(c + 1) >> 4, v; uint64_t a;
+            int vale = todo || M8(c) <= off;
+            switch (op) {
+            case 0: if (vale) { a = CTX_R(4); CTX_R(x) = M64(a); if (ptr) M64(ptr + 0x80 + 8 * x) = a; CTX_R(4) = a + 8; } i += 1; break;
+            case 1: v = x ? M32(c + 2) : M16(c + 2) * 8u; if (vale) CTX_R(4) += v; i += x ? 3 : 2; break;
+            case 2: if (vale) CTX_R(4) += x * 8 + 8; i += 1; break;
+            case 3: if (vale) CTX_R(4) = CTX_R(fr) - 16 * fo; i += 1; break;
+            case 4: case 5:
+                v = op == 4 ? M16(c + 2) * 8u : M32(c + 2);
+                if (vale) { a = M64(est) + v; CTX_R(x) = M64(a); if (ptr) M64(ptr + 0x80 + 8 * x) = a; }
+                i += op == 4 ? 2 : 3; break;
+            case 6: i += 2; break;       /* version 2: descripcion de epilogos */
+            case 8: case 9:
+                v = op == 8 ? M16(c + 2) * 16u : M32(c + 2);
+                if (vale) { a = M64(est) + v; CTX_X(x) = MV(a); if (ptr) M64(ptr + 8 * x) = a; }
+                i += op == 8 ? 2 : 3; break;
+            case 10: if (vale) { a = CTX_R(4) + (x ? 8 : 0); CTX_RIP = M64(a); CTX_R(4) = M64(a + 24); maquina = 1; } i += 1; break;
+            default: bench_log("[error] desenrollado: codigo %u en rva 0x%X\n", op, M32(ent)); bench_fatal();
+            }
+        }
+        uint64_t fin = u + 4 + 2 * ((nc + 1) & ~1u);
+        if (fl & 4) { u = base + (M32(fin + 8) & ~3u); primero = 0; continue; }
+        if (!maquina) { CTX_RIP = M64(CTX_R(4)); CTX_R(4) += 8; }
+        if (!(fl & U32(rcx) & 3) || off < (primero ? pro : 0)) return 0;
+        if (dat) M64(dat) = fin + 4;
+        return base + M32(fin);
+    }
+}
+W(RtlCaptureContext) {           /* vista del juego: vuelta a la funcion que llamo */
+    uint64_t ctx = rcx; memset(P(ctx), 0, 1232); M32(ctx + 0x30) = 0x10000F; M32(ctx + 0x34) = 0x1F80;
+    CTX_RIP = M64(rsp); CTX_R(4) = rsp + 8; CTX_R(1) = rcx; CTX_R(2) = rdx; CTX_R(8) = r8; CTX_R(9) = r9;
+    CTX_R(3) = g_cs[0]; CTX_R(5) = g_cs[1]; CTX_R(6) = g_cs[2]; CTX_R(7) = g_cs[3]; for (int i = 0; i < 4; i++) CTX_R(12 + i) = g_cs[4 + i];
+    return 0;
+}
+W(RaiseException) {              /* codigo, marcas, n, argumentos */
+    if (U32(rcx) == 0x04040400) return 0;        /* aviso de .NET al depurador: sin el, el propio runtime lo captura y sigue */
+    bench_log("[error] RaiseException codigo 0x%X desde rva 0x%llX\n", U32(rcx), (unsigned long long)(M64(rsp) - g_img)); bench_fatal(); return 0;
+}
+W(RtlUnwindEx) { bench_log("[error] RtlUnwindEx: excepcion de C++ del runtime, sin hacer (rva 0x%llX)\n", (unsigned long long)(M64(rsp) - g_img)); bench_fatal(); return 0; }
+
 /* ---------------- tabla ---------------- */
 #define F(n) { #n, w_##n }
 #define G(n, m) { #n, w_##m }
@@ -635,6 +700,7 @@ static const struct { const char *nom; xfn fn; } TAB[] = {
     F(IsProcessorFeaturePresent), NO(IsDebuggerPresent), F(IsProcessInJob), F(OpenProcess), F(GetExitCodeProcess), SI(SetProcessWorkingSetSize), F(OpenProcessToken), F(LookupPrivilegeValueW), SI(AdjustTokenPrivileges), F(GetVersionExW), F(VerSetConditionMask), SI(VerifyVersionInfoW),
     F(NtQuerySystemInformation), F(EventRegister), NO(EventEnabled), NO(EventWrite), NO(EventSetInformation), NO(EventUnregister), F(GetConsoleScreenBufferInfo), NO(SetConsoleTextAttribute), NO(GetConsoleMode), F(GetConsoleOutputCP), SI(SetProcessDPIAware),
     F(BCryptGenRandom), F(CoCreateGuid), F(CoInitializeEx), NO(CoUninitialize), F(CoGetApartmentType), F(ExitProcess), F(TerminateProcess), F(RaiseFailFastException), F(RtlPcToFileHeader),
+    F(RtlLookupFunctionEntry), F(RtlVirtualUnwind), F(RtlCaptureContext), F(RaiseException), F(RtlUnwindEx),
     SI(AddVectoredExceptionHandler), NO(SetUnhandledExceptionFilter), NO(UnhandledExceptionFilter), NO(DebugBreak),
 };
 #define NTAB ((int)(sizeof TAB / sizeof *TAB))
