@@ -308,6 +308,29 @@ static void mover_raton(uint64_t win) {
     ux = g_psx; uy = g_psy; push(ev);
 }
 
+/* CARRION_GLTRAZA=f1,f2,...: todas las llamadas a SDL, OpenGL, FMOD y Steam de esos frames (y las de antes del primero) con sus
+   argumentos, en gltraza.txt; los shaders del juego, en shaders\\NNN.glsl. Es material del juego: no sale de work/. */
+static struct { uint64_t a; char n[64]; } g_gl[256]; static int g_ngl; static FILE *g_glf; static LONG g_glfr[16]; static int g_nglfr = -1;
+static void gl_traza(uint64_t t, struct nblk *b) {
+    static uint64_t gpa; static int nsh;
+    if (g_nglfr < 0) { char v[128]; g_nglfr = 0; if (GetEnvironmentVariableA("CARRION_GLTRAZA", v, sizeof v)) { for (char *p = strtok(v, ","); p && g_nglfr < 16; p = strtok(NULL, ",")) g_glfr[g_nglfr++] = atoi(p); WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\gltraza.txt", g_capdir); g_glf = _wfopen(fn, L"w"); } }
+    if (!g_glf) return;
+    if (!gpa) { HMODULE m = GetModuleHandleA("SDL2.dll"); if (m) gpa = (uint64_t)GetProcAddress(m, "SDL_GL_GetProcAddress"); }
+    if (t == gpa && gpa) { int i = 0; while (i < g_ngl && g_gl[i].a != b->ret) i++; if (i == g_ngl && b->ret && g_ngl < 256) { g_gl[i].a = b->ret; snprintf(g_gl[i].n, 64, "%s", (char *)b->gpr[0]); g_ngl++; } fprintf(g_glf, "GPA %s\n", (char *)b->gpr[0]); return; }
+    const char *n = NULL; char nm[300]; for (int i = 0; i < g_ngl; i++) if (g_gl[i].a == t) n = g_gl[i].n;
+    if (n && !strcmp(n, "glShaderSource")) {
+        WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\shaders", g_capdir); CreateDirectoryW(fn, NULL); swprintf(fn, MAX_PATH, L"%ls\\shaders\\%03d.glsl", g_capdir, (int)b->gpr[0]); FILE *f = _wfopen(fn, L"wb"); nsh++;
+        char **s = (char **)b->gpr[2]; int32_t *l = (int32_t *)b->gpr[3]; for (int i = 0; f && i < (int)b->gpr[1]; i++) fwrite(s[i], 1, l && l[i] >= 0 ? (size_t)l[i] : strlen(s[i]), f); if (f) fclose(f);
+    }
+    int si = g_frames < 1; for (int i = 0; i < g_nglfr; i++) if (g_glfr[i] == g_frames) si = 1;
+    if (!si) return;
+    if (!n) { nombre_nativo(t, nm, sizeof nm); n = strchr(nm, '!') ? strchr(nm, '!') + 1 : nm; }
+    fprintf(g_glf, "%ld %s", g_frames, n); for (int i = 0; i < 4; i++) fprintf(g_glf, " %llX", (unsigned long long)b->gpr[i]); for (int i = 0; i < 5; i++) fprintf(g_glf, " %llX", (unsigned long long)b->stk[i]);
+    fprintf(g_glf, " | %g %g %g %g -> %llX", b->x[0].f[0], b->x[1].f[0], b->x[2].f[0], b->x[3].f[0], (unsigned long long)b->ret);
+    if (strstr(n, "AttribLocation") || strstr(n, "UniformLocation") || strstr(n, "GetEvent") || strstr(n, "LoadLibrary")) fprintf(g_glf, " \"%.60s\"", (char *)b->gpr[1]);
+    fputc('\n', g_glf); fflush(g_glf);
+}
+
 /* ---------------- llamada del juego a una funcion nativa ---------------- */
 static uint64_t call_native_with(uint64_t target, X64_P) {
     struct nblk b;
@@ -326,7 +349,7 @@ static uint64_t call_native_with(uint64_t target, X64_P) {
     uint64_t cs[8]; memcpy(cs, g_cs, sizeof cs);       /* el nativo conserva los registros del juego */
     uint64_t save = t_gsp; t_gsp = rsp;
     if (!ventana_antes(target, &b)) nb_call_native(&b);
-    ventana_despues(target, &b);
+    gl_traza(target, &b); ventana_despues(target, &b);
     t_gsp = save;
     if (target == g_swap && g_swap) { despues_de_swap(); mover_raton(rcx); }
     if (target == g_poll && g_poll && (uint32_t)b.ret && rcx && M32(rcx) == 0x200) {      /* SDL_WINDOWEVENT */

@@ -10,6 +10,7 @@ sube() { q fs upload --yes "$1" "$2.$T"; "$A" fs move "$2" "$D/viejo/$(basename 
 if [ "$VPK" != "-" ]; then echo "== instalar"; q fs upload --yes "$VPK" "$D/viejo/app_$T.vpk"; q app install --yes "$D/viejo/app_$T.vpk" --timeout 300; fi
 echo "== ajustes"; printf '%s\n' $ENT > "$TMP/entorno.txt"; echo "$ARGS" > "$TMP/argumentos.txt"; sube "$TMP/entorno.txt" "$D/entorno.txt"; sube "$TMP/argumentos.txt" "$D/argumentos.txt"
 echo "== lanzar"; q app launch $ID; sleep "$SEG"
+"$A" screen capture --output "$OUT/vita_$T.jpg" 2>&1 | tail -c 120; echo; echo "captura: vita_$T.jpg"
 "$A" system snapshot 2>/dev/null | python3 -c "import json,sys; r=json.load(sys.stdin)['result']; print('primer plano:', r['foreground'])"
 "$A" app close $ID >/dev/null 2>&1; sleep 3
 q fs move "$D/registro.txt" "$D/viejo/registro_$T.txt"; q fs download "$D/viejo/registro_$T.txt" "$OUT/registro_$T.txt"

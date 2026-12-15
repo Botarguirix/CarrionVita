@@ -1,6 +1,6 @@
 /* Anfitrion de la Vita (fase 4f): carga Carrion.exe del usuario, prepara el hilo principal y entra en el codigo traducido.
  * Carpeta: ux0:data/carrion/ (juego/Carrion.exe y juego/Content, entorno.txt y argumentos.txt opcionales).
- * Registro: ux0:data/carrion/registro.txt. Aun sin SDL, OpenGL ni FMOD: sus funciones se anotan y devuelven 0. */
+ * Registro: ux0:data/carrion/registro.txt. SDL, OpenGL, FMOD y Steam: nativas.c; lo que falta se anota y devuelve 0. */
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/io/fcntl.h>
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <malloc.h>
 #include "x64rt.h"
@@ -21,7 +22,7 @@ int sceAppMgrGrowMemory(unsigned int size, int killMiniApps);   /* lo habilita e
 uint32_t os_vita_libre(void); void os_vita_fpu(void);
 void *os_hilo_crea_pila(void (*fn)(void *), void *arg, size_t pila);
 uint32_t x64_reubica(uint8_t *img, uint32_t size_img, uint64_t base, uint32_t rel_rva, uint32_t rel_sz);
-int prueba_hilos(int vueltas);
+int prueba_hilos(int vueltas); void prueba_graficos(int segundos); void pr_diag_main(const char *);
 
 /* ---------------- registro ---------------- */
 static os_cerrojo g_logl; static int g_loglisto;
@@ -71,13 +72,16 @@ static void div0(void) { struct hilo *t = YO; if (t) x64_fallo(&t->h, 0xC0000094
 int __aeabi_idiv0(int r) { div0(); return r; }
 long long __aeabi_ldiv0(long long r) { div0(); return r; }
 
-/* ---------------- bibliotecas que aun no existen en la Vita: SDL2, OpenGL, FMOD, Lua, steam_api ---------------- */
+/* ---------------- bibliotecas nativas del juego: modulos y direcciones ficticios que llevan a nativas.c ---------------- */
 #define MOD0 0xF1000000u
 #define FUN0 0xF2000000u
 #define NFUN 2048
-static char *g_mod[16], *g_fun[NFUN]; static uint32_t g_veces[NFUN]; static int g_nmod, g_nfun;
+xfn nativa(const char *nombre);      /* nativas.c */
+static char *g_mod[16], *g_fun[NFUN]; static xfn g_fn[NFUN]; static uint32_t g_veces[NFUN]; static int g_nmod, g_nfun;
 void *os_dl_abre(const char *nombre) {
     const char *q = strrchr(nombre, '\\'); if (q) nombre = q + 1;
+    /* la copia es la de GOG (15-12): en su carpeta no hay steam_api64.dll, asi que aqui tampoco existe */
+    if (!strcasecmp(nombre, "steam_api64.dll") || !strcasecmp(nombre, "steam_api64")) return NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i], nombre)) return (void *)(uintptr_t)(MOD0 + i * 16);
     if (g_nmod == 16) return NULL;
     g_mod[g_nmod] = strdup(nombre); return (void *)(uintptr_t)(MOD0 + g_nmod++ * 16);
@@ -86,20 +90,18 @@ void *os_dl_busca(void *m, const char *nombre) {
     uint32_t k = ((uint32_t)(uintptr_t)m - MOD0) / 16; if (k >= (uint32_t)g_nmod || g_nfun == NFUN) return NULL;
     char b[200]; snprintf(b, sizeof b, "%s!%s", g_mod[k], nombre);
     for (int i = 0; i < g_nfun; i++) if (!strcmp(g_fun[i], b)) return (void *)(uintptr_t)(FUN0 + i * 16);
-    g_fun[g_nfun] = strdup(b); return (void *)(uintptr_t)(FUN0 + g_nfun++ * 16);
+    g_fn[g_nfun] = nativa(nombre); g_fun[g_nfun] = strdup(b); return (void *)(uintptr_t)(FUN0 + g_nfun++ * 16);
 }
 static uint64_t b_nada(X64_P) { g_x[0].u64[0] = g_x[0].u64[1] = 0; return 0; }
-static uint64_t b_sdl_init(X64_P) {
-    bench_log("[hito] el juego llama a SDL_Init a los %u ms del arranque\n", (unsigned)(sceKernelGetProcessTimeWide() / 1000));
-    w32_informe(); bench_log("[memoria] libre %u MiB; %d hilos del juego\n[fin]\n", (unsigned)(os_vita_libre() >> 20), g_nhilos); os_fin(0);
-}
 xfn x64_dispatch_native(uint64_t a) {
-    xfn f = w32_resuelve(a); if (f) return f;
-    uint32_t d = (uint32_t)a; if (a >> 32) goto mal;
-    if (d >= FUN0 && d < FUN0 + (uint32_t)g_nfun * 16) {
-        uint32_t k = (d - FUN0) / 16; if (!g_veces[k]++) bench_log("[falta] %s\n", g_fun[k]);
-        return strstr(g_fun[k], "!SDL_Init") && !strcmp(strstr(g_fun[k], "!SDL_Init"), "!SDL_Init") ? b_sdl_init : b_nada;
+    uint32_t d = (uint32_t)a;
+    if (d >= FUN0 && d < FUN0 + (uint32_t)g_nfun * 16 && !(a >> 32)) {
+        uint32_t k = (d - FUN0) / 16; if (g_fn[k]) return g_fn[k];
+        if (!g_veces[k]++) bench_log("[falta] %s\n", g_fun[k]);
+        return b_nada;
     }
+    xfn f = w32_resuelve(a); if (f) return f;
+    if (a >> 32) goto mal;
     /* thunks que genera el runtime (RVA 0x3DDA0): mov r10, datos; jmp [r10 + desplazamiento] */
     if (d >= 0x81000000u && d < 0xE0000000u && M16(d) == 0xBA49 && (M32(d + 10) & 0xFFFFFF) == 0xA2FF41) {
         uint64_t r10 = M64(d + 2); YO->h.ain[1] = r10; return x64_dispatch(M64(r10 + (int64_t)(int32_t)M32(d + 13)));
@@ -126,6 +128,22 @@ static int carga_exe(const char *ruta) {
     uint32_t n = x64_reubica(m, tam, base, *(uint32_t *)(cab + g_dd + 40), *(uint32_t *)(cab + g_dd + 44));
     M64(g_img + o + 24) = g_img; ENTRADA = *(uint32_t *)(cab + o + 16);
     bench_log("[vita] imagen en 0x%08X, %u KiB, %u reubicaciones\n", (unsigned)g_img, tam >> 10, n); return 0;
+}
+/* datos del juego en un .tar (ustar) que sube el usuario: se extrae en juego/ y se aparta. Mucho mas rapido que subir cientos de archivos */
+static void desempaqueta(const char *nombre) {
+    char r[128], q[400]; snprintf(r, sizeof r, RAIZ "/%s.tar", nombre); SceUID f = sceIoOpen(r, SCE_O_RDONLY, 0); if (f < 0) return;
+    uint8_t h[512], *b = malloc(256 << 10); int n = 0, mal = 0; uint64_t t = sceKernelGetProcessTimeWide();
+    while (b && sceIoRead(f, h, 512) == 512 && h[0]) {
+        uint32_t tam = strtoul((char *)h + 124, NULL, 8), resto = tam; char nom[101] = {0}, pre[156] = {0}; memcpy(nom, h, 100); memcpy(pre, h + 345, 155);
+        if (h[156] == '5') continue;                                  /* carpeta: se crean al escribir sus archivos */
+        snprintf(q, sizeof q, RAIZ "/juego/%s%s%s", pre, pre[0] ? "/" : "", nom); if (strstr(q, "..") || strchr(q + 5, ':')) { mal++; sceIoLseek32(f, (tam + 511) & ~511u, SCE_SEEK_CUR); continue; }
+        for (char *p = q + sizeof RAIZ "/juego/" - 1; (p = strchr(p, '/')); p++) { *p = 0; sceIoMkdir(q, 0777); *p = '/'; }
+        SceUID g = sceIoOpen(q, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666); if (g < 0) mal++;
+        while (resto) { uint32_t k = resto > (256u << 10) ? 256u << 10 : resto, l = (k + 511) & ~511u; if (sceIoRead(f, b, l) != (int)l) { mal++; break; } if (g >= 0 && sceIoWrite(g, b, k) != (int)k) mal++; resto -= k; }
+        if (g >= 0) sceIoClose(g); n++; if (resto) break;
+    }
+    free(b); sceIoClose(f); snprintf(q, sizeof q, RAIZ "/viejo/%s_%llu.tar", nombre, (unsigned long long)t); sceIoMkdir(RAIZ "/viejo", 0777); if (!mal) sceIoRename(r, q);
+    bench_log("[datos] %s.tar: %d archivos, %d fallos, %u ms\n", nombre, n, mal, (unsigned)((sceKernelGetProcessTimeWide() - t) / 1000));
 }
 static uint16_t g_cmdw[1024];
 static void linea_comandos(void) {
@@ -154,7 +172,11 @@ static void principal(void *p) {
         static const uint16_t nada[1]; w32_inicia("C:\\juego\\Carrion.exe", nada); int v = os_entorno("CARRION_VUELTAS", b, sizeof b) > 0 ? atoi(b) : 2000;
         hilo_mio(1); bench_log("[prueba] hilos: %d vueltas\n", v); prueba_hilos(v); w32_informe(); bench_log("[fin]\n"); os_fin(0);
     }
+    if (os_entorno("CARRION_PRUEBA", b, sizeof b) > 0 && !strcmp(b, "graficos")) {
+        desempaqueta("glsl"); int v = os_entorno("CARRION_VUELTAS", b, sizeof b) > 0 ? atoi(b) : 40; prueba_graficos(v); bench_log("[fin]\n"); os_fin(0);
+    }
     if (!x64_table_n) { bench_log("[vita] este ejecutable no lleva el juego\n[fin]\n"); os_fin(0); }
+    desempaqueta("datos"); desempaqueta("audio");
     if (carga_exe(RAIZ "/juego/Carrion.exe")) { bench_log("[fin]\n"); os_fin(2); }
     linea_comandos(); w32_inicia("C:\\juego\\Carrion.exe", g_cmdw); os_cambia_dir("C:\\juego");
     int ni = 0, nf = 0;
@@ -176,6 +198,7 @@ static void principal(void *p) {
 }
 int main(void) {
     sceIoMkdir(RAIZ, 0777); sceIoMkdir(RAIZ "/juego", 0777); sceIoRemove(RAIZ "/registro.txt"); os_cerrojo_ini(&g_logl); g_loglisto = 1;
+    if (0) pr_diag_main("main antes de DMR");   /* diagnostico del compilador de shaders: ver docs/CHECKPOINT.md */
     uint32_t antes = os_vita_libre(); int mas = 0;
     for (int mb = 128; mb >= 16; mb /= 2) if (sceAppMgrGrowMemory((unsigned)mb << 20, 1) >= 0) { mas = mb; break; }
     bench_log("[vita] CPU %d MHz; RAM libre %u MiB, DMR +%d -> %u MiB\n", scePowerGetArmClockFrequency(), (unsigned)(antes >> 20), mas, (unsigned)(os_vita_libre() >> 20));
