@@ -8,8 +8,8 @@ Leyenda: ✅ medido · ⚠️ estimación o sin probar · 🖥️ solo en el PC.
 | 4a | Inventario de las funciones de Windows que llama el juego | Lista cerrada con el número de llamadas de cada una |
 | 4b | Capa propia `win32mini.c` sobre una interfaz `os_*` pequeña, probada en el arnés (SDL, OpenGL y FMOD siguen siendo los reales) | ✅ 🖥️ Menú y 2 niveles sin `kernel32` real |
 | 4c | Excepciones y desenrollado de pila sin `ntdll` | ✅ 🖥️ Excepciones capturadas y sin capturar, sin `Rtl*` de Windows |
-| 4d | Recolector de basura (GC) sin suspender hilos | 10 min en jungle con 12 hilos sin fallos, con el coste medido |
-| 4e | Hilos a presión: 385 instrucciones `lock`, eventos, semáforos | Prueba de estrés limpia |
+| 4d | Recolector de basura (GC) sin suspender hilos | ✅ 🖥️ 10 min con 12 núcleos declarados sin fallos, con el coste medido (en overworld: en jungle el guion muere al minuto) |
+| 4e | Hilos a presión: 385 instrucciones `lock`, eventos, semáforos | ✅ 🖥️ Prueba de estrés limpia |
 | 4f | La capa en la Vita sobre `sceKernel*` | Primer arranque sin gráficos hasta iniciar SDL |
 
 ## 4a · Inventario 🖥️
@@ -103,6 +103,31 @@ Las paradas se completaron siempre y la mayoría tardó menos de 50 µs. En otra
 - Es **una ejecución por caso**: vale para decir que funciona sin suspender, no que sea más rápido. La medida es una cota superior.
 - ⚠️ Riesgo: un bucle largo sin llamadas retrasa la parada. Las de 15–20 ms de overworld en el PC serán más largas en la Vita. Falta ver qué hilo las causa.
 - Por tanto, los puntos de control en cada función y bucle que preveía el plan **no hacen falta de entrada**.
+
+### GC a presión
+| Prueba (60 fps, con la capa) | Duración | Recolecciones | Parada máxima | Fallos |
+|---|---|---|---|---|
+| jungle, generación 0 de 64 KiB (`CARRION_GEN0=64`) | 100 s | 2183 | 1,6 ms | 0 |
+| overworld, generación 0 de 256 KiB, 12 núcleos y retardos al azar | 620 s | 848 | 2,2 ms | 0 |
+| jungle, verificador del montículo (`RH_HeapVerify=1`) | 400 s, solo ~60 jugando | 84 | 1,7 ms | 0 |
+| overworld, verificador del montículo | 300 s | 54 | 1,2 ms | 0 |
+
+Con el verificador, el propio runtime revisa todos los objetos en cada recolección. En otra ejecución, con generación 0 de 64 KiB, pasó 1473 revisiones durante la carga (el nivel no llegó a empezar, de lento que iba). No he provocado una corrupción a propósito para ver cómo la avisa.
+
+## 4e · Hilos a presión ✅ 🖥️
+**Dos fallos del traductor, corregidos:**
+- **Instrucciones `lock` y `xchg`.** Iban con un cerrojo por dirección, que no protege de una escritura normal simultánea: soltar un cerrojo con `mov` mientras otro hilo hace `xchg` podía dejarlo tomado para siempre. Aislado con 4 hilos, se bloqueaba a las 4112 vueltas de 12 millones; con la operación atómica del procesador termina. Ahora son atómicas reales (`ldrex`/`strex` en ARM). `cmpxchg16b` (2 usos) sigue con cerrojo en ARM, escribiendo las mitades en orden seguro.
+- **`pause`** se traducía como nada, y el compilador podía no volver a leer la memoria en un bucle de espera. Ahora la obliga a releer.
+
+En el juego no se había visto ningún bloqueo por esto.
+
+**Pruebas:**
+- `CARRION_PRUEBA=hilos`: 12 hilos × 20.000 vueltas sobre secciones críticas, mutex, semáforos, eventos, variables de condición y atómicas. Recuentos exactos, también con retardos.
+- `CARRION_CAOS=n`: uno de cada n pasos por esperas y cerrojos cede el turno o duerme 1 ms. jungle (n=50, 12 núcleos, 100 s) y overworld (n=200, 620 s) sin fallos.
+
+**⚠️ Para la Vita (4f), que el PC no puede comprobar:**
+- El x86 ordena las escrituras entre núcleos y ARM no. El código del juego cuenta con ese orden, así que lo prudente es empezar con **todos los hilos del juego en un solo núcleo** y repartir después solo lo que se compruebe seguro.
+- El planificador de la Vita va por prioridades estrictas: un hilo girando en espera puede no dejar correr al que tiene el cerrojo. Esos bucles deberán ceder el turno.
 
 ## Arnés: no tocar el escritorio
 Las primeras medidas del 15-12 no valían: al perder el foco, el juego se minimizaba y dibujaba en negro. Además, la pantalla completa cambiaba el modo del monitor. Ahora el arnés:

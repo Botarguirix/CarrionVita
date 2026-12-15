@@ -655,6 +655,45 @@ static int iny_veh(EXCEPTION_RECORD *r, CONTEXT *c) {
     }
     return 0;
 }
+/* CARRION_PRUEBA=hilos: cada pieza de sincronizacion de la capa y las atomicas del traductor, con varios hilos y recuento exacto */
+#define CAPA(n, ...) ph_llama(n, (uint64_t[6]){ __VA_ARGS__ })
+static uint64_t ph_llama(const char *n, const uint64_t *a) {
+    uint64_t pila[16] = { 0 }; pila[5] = a[4]; pila[6] = a[5]; ensure_thread(0);
+    return w32_resuelve(w32_direccion(n))((uint64_t)pila, &t_hilo, a[0], a[1], a[2], a[3], 0, 0, 0, 0);
+}
+static _Alignas(16) struct { uint64_t cs[5], cv, cv2, mutex, sem, huecos, autoev, manual, fin; uint32_t giro, atom, marcas; uint64_t atom64; long cuenta_cs, cuenta_mx, cuenta_ev, cuenta_giro; int cola, hechos, quitados, dentro; volatile long semdentro, malos, pasos; } ph;
+enum { PH_N = 12, PH_V = 20000 };
+static DWORD WINAPI ph_hilo(void *p) {
+    int id = (int)(intptr_t)p; uint64_t cs = (uint64_t)ph.cs; uint64_t dos[2] = { ph.mutex, ph.manual };
+    for (int i = 0; i < PH_V; i++) {
+        CAPA("EnterCriticalSection", cs); CAPA("EnterCriticalSection", cs); if (ph.dentro++) ph.malos++; ph.cuenta_cs++; ph.dentro--; CAPA("LeaveCriticalSection", cs); CAPA("LeaveCriticalSection", cs);
+        if (CAPA("WaitForSingleObject", ph.mutex, 0xFFFFFFFF)) ph.malos++; ph.cuenta_mx++; CAPA("ReleaseMutex", ph.mutex);
+        if (i % 4 == 0) { if (CAPA("WaitForMultipleObjectsEx", 2, (uint64_t)dos, 1, 0xFFFFFFFF)) ph.malos++; ph.cuenta_mx++; CAPA("ReleaseMutex", ph.mutex); }   /* todos */
+        CAPA("WaitForSingleObject", ph.sem, 0xFFFFFFFF); if (InterlockedIncrement(&ph.semdentro) > 3) ph.malos++; InterlockedDecrement(&ph.semdentro); CAPA("ReleaseSemaphore", ph.sem, 1, 0);
+        while (CAPA("WaitForSingleObject", ph.autoev, (uint64_t)(i % 3)) == 0x102) { }                    /* evento automatico como cerrojo, con tiempo limite */
+        ph.cuenta_ev++; CAPA("SetEvent", ph.autoev);
+        while (x64_xchg32((uint64_t)&ph.giro, 1)) X64_PAUSA();                                         /* como los cerrojos del GC: se sueltan con mov */
+        ph.cuenta_giro++; __atomic_signal_fence(__ATOMIC_SEQ_CST); M32((uint64_t)&ph.giro) = 0;
+        x64_add32((uint64_t)&ph.atom, 3); x64_add64((uint64_t)&ph.atom64, 0x100000001ull);
+        if (x64_or32((uint64_t)&ph.marcas, 1u << id) & (1u << id)) ph.malos++;
+        if (!(x64_and32((uint64_t)&ph.marcas, ~(1u << id)) & (1u << id))) ph.malos++;
+        CAPA("EnterCriticalSection", cs);                                                               /* productor y consumidor */
+        if (id & 1) { while (!ph.cola) CAPA("SleepConditionVariableCS", (uint64_t)&ph.cv, cs, 0xFFFFFFFF); ph.cola--; ph.quitados++; CAPA("WakeConditionVariable", (uint64_t)&ph.cv2); }
+        else { while (ph.cola >= 4) CAPA("SleepConditionVariableCS", (uint64_t)&ph.cv2, cs, 0xFFFFFFFF); ph.cola++; ph.hechos++; CAPA("WakeConditionVariable", (uint64_t)&ph.cv); }
+        CAPA("LeaveCriticalSection", cs);
+        InterlockedIncrement(&ph.pasos);
+    }
+    return 0;
+}
+static void prueba_hilos(void) {
+    HANDLE t[PH_N]; DWORD t0 = GetTickCount(); long n = (long)PH_N * PH_V;
+    CAPA("InitializeCriticalSection", (uint64_t)ph.cs); ph.mutex = CAPA("CreateMutexExW", 0, 0, 0); ph.sem = CAPA("CreateSemaphoreExW", 0, 3, 3);
+    ph.autoev = CAPA("CreateEventW", 0, 0, 1); ph.manual = CAPA("CreateEventW", 0, 1, 1);
+    for (int i = 0; i < PH_N; i++) t[i] = CreateThread(NULL, 0, ph_hilo, (void *)(intptr_t)i, 0, NULL);
+    for (long a = -1; WaitForMultipleObjects(PH_N, t, TRUE, 10000) == WAIT_TIMEOUT; a = ph.pasos) if (a == ph.pasos) { bench_log("[prueba] hilos BLOQUEADOS en %ld de %ld\n", a, n); return; }
+    int ok = !ph.malos && ph.cuenta_cs == n && ph.cuenta_mx == n + n / 4 && ph.cuenta_ev == n && ph.cuenta_giro == n && ph.atom == (uint32_t)(3 * n) && ph.atom64 == 0x100000001ull * n && !ph.marcas && !ph.cola && ph.hechos == n / 2 && ph.quitados == n / 2;
+    bench_log("[prueba] hilos %s: %d hilos x %d vueltas en %lu ms; malos %ld, cs %ld, mutex %ld, evento %ld, giro %ld, cola %d/%d\n", ok ? "BIEN" : "MAL", PH_N, PH_V, GetTickCount() - t0, ph.malos, ph.cuenta_cs, ph.cuenta_mx, ph.cuenta_ev, ph.cuenta_giro, ph.hechos, ph.quitados);
+}
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *r = ep->ExceptionRecord; CONTEXT *c = ep->ContextRecord;
     if (g_niny && iny_veh(r, c)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -771,6 +810,8 @@ int wmain(int argc, WCHAR **argv) {
     /* Ajustes del GC (GCConfig de CoreRT): el runtime solo los toca si la configuracion los da, asi que basta escribirlos antes.
        CARRION_GCSEG: GCSegmentSize en MiB (potencia de 2, minimo 4; con la capa, 16 si no se dice otra cosa); los objetos grandes usan la mitad. */
     { char b[16] = "16"; if (GetEnvironmentVariableA("CARRION_GCSEG", b, sizeof b) || con_capa()) { M64(g_img + 0x1BBA838) = (uint64_t)atoi(b) << 20; bench_log("[arnes] segmentos del GC de %s MiB\n", b); } }
+    /* CARRION_GEN0: GCGen0MaxBudget en KiB (poco: muchas mas recolecciones) */
+    { char b[16]; if (GetEnvironmentVariableA("CARRION_GEN0", b, sizeof b)) { M64(g_img + 0x1BBA868) = (uint64_t)atoi(b) << 10; bench_log("[arnes] generacion 0 del GC: %s KiB\n", b); } }
     /* TLS implicito */
     if (dd[9].Size) {
         IMAGE_TLS_DIRECTORY64 *td = (void *)(IMG + dd[9].VirtualAddress);
@@ -780,7 +821,8 @@ int wmain(int argc, WCHAR **argv) {
         tls_cbs = td->AddressOfCallBacks ? (uint64_t *)HP(td->AddressOfCallBacks) : NULL;
         bench_log("[arnes] TLS: %zu + %zu bytes\n", tls_raw, tls_zero);
     }
-    { char b[32]; if (con_capa() && GetEnvironmentVariableA("CARRION_PRUEBA", b, sizeof b) && !strcmp(b, "desenrollar")) { ensure_thread(0); prueba_desenrollar(); return 0; } }
+    { char b[32] = ""; if (con_capa() && GetEnvironmentVariableA("CARRION_PRUEBA", b, sizeof b) && !strcmp(b, "desenrollar")) { ensure_thread(0); prueba_desenrollar(); return 0; }
+      if (con_capa() && !strcmp(b, "hilos")) { prueba_hilos(); return 0; } }
     AddVectoredExceptionHandler(1, veh); iny_prepara();
     ensure_thread(1);
     run_tls_callbacks(DLL_PROCESS_ATTACH);

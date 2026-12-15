@@ -287,6 +287,13 @@ static int intenta(struct espera *w) {
     for (int i = 0; i < w->n; i++) if (lista(w->o[i], w->yo)) { toma(w->o[i], w->yo); w->res = i; return 1; }
     return 0;
 }
+/* CARRION_CAOS=n: uno de cada n pasos por esperas, avisos y cerrojos cede el turno o duerme 1 ms, para sacar a la luz carreras */
+static uint32_t g_caos;
+static void caos(void) {
+    static volatile uint32_t sem = 2463534242u; if (!g_caos) return;
+    uint32_t x = __atomic_fetch_add(&sem, 0x9E3779B9u, __ATOMIC_RELAXED); x ^= x >> 16; x *= 0x45D9F3Bu; x ^= x >> 15;
+    if (x % g_caos == 0) { if (x >> 28) os_cede(); else os_duerme(1); }
+}
 static void encola(struct espera *w) { struct espera **p = &g_cola; while (*p) p = &(*p)->sig; w->sig = NULL; *p = w; }
 static void avisa(void) {           /* con g_l cerrado: algun objeto cambio */
     for (struct espera **p = &g_cola; *p;) {
@@ -308,6 +315,7 @@ static int aguarda(struct espera *w, uint32_t ms) {
     os_abrir(&g_l); os_sem_baja(w->yo->sem, SIEMPRE); return w->res;      /* llego justo al agotarse */
 }
 static uint32_t espera(struct x64_hilo *H, uint32_t n, const uint64_t *hs, int todos, uint32_t ms) {
+    caos();
     struct obj *o[64]; if (n < 1 || n > 64) { T_ERR = 87; return 0xFFFFFFFFu; }
     for (uint32_t i = 0; i < n; i++) { o[i] = de(H, hs[i]); if (!o[i]) { bench_log("[capa] espera con handle invalido 0x%llX\n", (unsigned long long)hs[i]); T_ERR = 6; return 0xFFFFFFFFu; } }
     struct espera w = { NULL, o, (int)n, todos, yo(H), 0, -1 };
@@ -324,7 +332,7 @@ W(CloseHandle) { struct obj *o = rcx == (uint64_t)-2 ? NULL : de(H, rcx); if (!o
 W(DuplicateHandle) { struct obj *o = de(H, rdx); if (!o) FALLA(6); coge(o); M64(r9) = HND(o); return 1; }
 W(CreateEventW) { struct obj *o = nuevo(O_EVENTO); o->manual = U32(rdx) != 0; o->senal = U32(r8) != 0; T_ERR = 0; return HND(o); }
 W(CreateEventExW) { struct obj *o = nuevo(O_EVENTO); o->manual = U32(r8) & 1; o->senal = U32(r8) >> 1 & 1; T_ERR = 0; return HND(o); }
-W(SetEvent) { struct obj *o = de(H, rcx); if (!o) FALLA(6); os_cerrar(&g_l); o->senal = 1; avisa(); os_abrir(&g_l); return 1; }
+W(SetEvent) { struct obj *o = de(H, rcx); if (!o) FALLA(6); caos(); os_cerrar(&g_l); o->senal = 1; avisa(); os_abrir(&g_l); caos(); return 1; }
 W(ResetEvent) { struct obj *o = de(H, rcx); if (!o) FALLA(6); os_cerrar(&g_l); o->senal = 0; os_abrir(&g_l); return 1; }
 W(CreateMutexExW) { struct obj *o = nuevo(O_MUTEX); if (U32(r8) & 1) { o->dueno = yo(H); o->veces = 1; } T_ERR = 0; return HND(o); }
 W(ReleaseMutex) {
@@ -367,12 +375,12 @@ static void cs_sale(uint64_t c) {
     if (__atomic_exchange_n((int32_t *)P(c + 8), 0, __ATOMIC_RELEASE) == 2) { os_cerrar(&g_l); avisa_dir(c, 0); os_abrir(&g_l); }
 }
 W(InitializeCriticalSection) { memset(P(rcx), 0, 40); return 1; }
-W(EnterCriticalSection) { cs_entra(H, rcx); return 0; }
-W(LeaveCriticalSection) { cs_sale(rcx); return 0; }
+W(EnterCriticalSection) { cs_entra(H, rcx); caos(); return 0; }
+W(LeaveCriticalSection) { caos(); cs_sale(rcx); return 0; }
 W(SleepConditionVariableCS) {
     struct espera w = { NULL, NULL, 0, 0, yo(H), rcx, -1 };
     os_cerrar(&g_l); encola(&w); os_abrir(&g_l);
-    cs_sale(rdx); int r = aguarda(&w, U32(r8)); cs_entra(H, rdx);
+    caos(); cs_sale(rdx); int r = aguarda(&w, U32(r8)); cs_entra(H, rdx);
     if (r < 0) FALLA(1460);
     return 1;
 }
@@ -414,7 +422,7 @@ W(GetCurrentThread) { return (uint64_t)-2; }
 W(GetCurrentThreadId) { return os_hilo_id(); }
 W(GetCurrentProcess) { return INVALIDO; }
 W(GetCurrentProcessId) { return 1000; }
-W(SwitchToThread) { os_cede(); return 1; }
+W(SwitchToThread) { caos(); os_cede(); return 1; }
 W(Sleep) { if (U32(rcx)) os_duerme(U32(rcx)); else os_cede(); return 0; }
 
 /* ---------------- tiempo ---------------- */
@@ -733,6 +741,7 @@ void w32_informe(void) {
 }
 void w32_inicia(const char *exe, const uint16_t *cmdw) {
     os_cerrojo_ini(&g_l); os_cerrojo_ini(&g_mem_l);
+    { char b[16]; if (os_entorno("CARRION_CAOS", b, sizeof b) > 0) { g_caos = (uint32_t)atoi(b); bench_log("[capa] caos: 1 de cada %u pasos\n", g_caos); } }
     g_zona = HND(os_zona_muerta((N_ZONA + 64) * 16));
     g_mem_n = os_bloque_tam(); uint8_t *m = os_bloque(g_mem_n + GRAN);
     if (!m) { bench_log("[error] sin memoria para el bloque de %llu MiB\n", (unsigned long long)g_mem_n >> 20); bench_fatal(); }

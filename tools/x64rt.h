@@ -196,7 +196,23 @@ static inline X128 X_CVTTPS2DQ(X128 a) { X128 r; for (int i = 0; i < 4; i++) r.s
 static inline X128 X_CVTPS2DQ(X128 a) { X128 r; for (int i = 0; i < 4; i++) r.s32[i] = x_f2i_t(__builtin_rintf(a.f[i])); return r; }
 static inline X128 X_CVTPS2PD(X128 a) { X128 r; r.d[0] = a.f[0]; r.d[1] = a.f[1]; return r; }
 
-/* instrucciones lock (y xchg con memoria): cerrojo por direccion; mismo comportamiento y flags que la instruccion normal */
+/* Instrucciones lock (y xchg con memoria): atomicas del procesador (ldrex/strex en ARM). Hasta el 15-12 iban con un cerrojo por
+   direccion, que pierde las escrituras normales simultaneas: soltar un cerrojo con mov mientras otro hilo hace xchg lo dejaba
+   tomado para siempre. Todas devuelven el valor anterior. */
+#define X64_ATOM(n) \
+static inline uint64_t x64_xchg##n(uint64_t a, uint64_t v) { return __atomic_exchange_n((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
+static inline uint64_t x64_add##n(uint64_t a, uint64_t v) { return __atomic_fetch_add((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
+static inline uint64_t x64_or##n(uint64_t a, uint64_t v) { return __atomic_fetch_or((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
+static inline uint64_t x64_and##n(uint64_t a, uint64_t v) { return __atomic_fetch_and((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
+static inline uint64_t x64_cas##n(uint64_t a, uint64_t e, uint64_t v) { uint##n##_t x = (uint##n##_t)e; __atomic_compare_exchange_n((uint##n##_t *)HP(a), &x, (uint##n##_t)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return x; }
+X64_ATOM(8) X64_ATOM(16) X64_ATOM(32) X64_ATOM(64)
+/* bucles de espera: obliga a releer la memoria en cada vuelta */
+#if defined(__x86_64__)
+#define X64_PAUSA() __asm__ volatile("pause" ::: "memory")
+#else
+#define X64_PAUSA() __asm__ volatile("yield" ::: "memory")
+#endif
+/* el resto (cmpxchg16b en ARM): cerrojo por direccion */
 extern volatile uint8_t x64_locks[64];
 static inline uint32_t x64_lock(uint64_t a) {
     uint32_t l = ((uint32_t)a >> 3) & 63;
@@ -204,4 +220,15 @@ static inline uint32_t x64_lock(uint64_t a) {
     return l;
 }
 static inline void x64_unlock(uint32_t l) { __atomic_clear(&x64_locks[l], __ATOMIC_RELEASE); }
+/* cmpxchg16b: solo lo usa la cache de despacho de interfaces, que se lee sin cerrojo. En ARM la mitad alta (la cache, que solo
+   crece) se escribe antes que la baja (el codigo que la recorre): quien lea a medias recorre de menos, nunca de mas. */
+static inline int x64_cas128(uint64_t a, uint64_t *lo, uint64_t *hi, uint64_t nlo, uint64_t nhi) {
+#if defined(__x86_64__)
+    uint8_t ok; __asm__ volatile("lock cmpxchg16b %1; sete %0" : "=q"(ok), "+m"(*(X128 *)HP(a)), "+a"(*lo), "+d"(*hi) : "b"(nlo), "c"(nhi) : "cc", "memory"); return ok;
+#else
+    uint32_t l = x64_lock(a); uint64_t vl = M64(a), vh = M64(a + 8); int ok = vl == *lo && vh == *hi;
+    if (ok) { M64(a + 8) = nhi; __atomic_thread_fence(__ATOMIC_SEQ_CST); M64(a) = nlo; } else { *lo = vl; *hi = vh; }
+    x64_unlock(l); return ok;
+#endif
+}
 #endif

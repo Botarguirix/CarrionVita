@@ -570,7 +570,8 @@ class Fn:
     def tr_extra(self, i, k):
         """Instrucciones poco frecuentes: cpuid, bits sueltos, SSE entero empaquetado."""
         op, a = i.op, i.args
-        if op in ("pause", "prefetchnta", "prefetchw", "prefetcht0", "prefetcht1", "prefetcht2", "lfence", "sfence"):
+        if op == "pause": return "X64_PAUSA();"
+        if op in ("prefetchnta", "prefetchw", "prefetcht0", "prefetcht1", "prefetcht2", "lfence", "sfence"):
             return ";"
         if op == "mfence": return "__sync_synchronize();"
         if op == "cpuid":
@@ -635,8 +636,7 @@ class Fn:
         if op == "cmpxchg16b":
             self.used.update(["rax", "rbx", "rcx", "rdx"])
             sz, ad = self.mem(a[0], i)
-            return ("{uint64_t a_=%s, lo_=M64(a_), hi_=M64(a_+8); if(lo_==rax&&hi_==rdx){zf=1; M64(a_)=rbx; M64(a_+8)=rcx;} "
-                    "else {zf=0; rax=lo_; rdx=hi_;}}" % ad)
+            return "zf=x64_cas128(%s,&rax,&rdx,rbx,rcx);" % ad
         if op in ("rcr", "rcl") and (len(a) == 1 or a[1] == "1" or a[1] == "0x1"):
             bits = self.size_of(a[0]); x = self.rd(a[0], i, bits); m = MASK[bits]
             if op == "rcr":
@@ -685,12 +685,29 @@ class Fn:
         if ("lock" in i.pre or op == "xchg") and a and any(self.is_mem(x) for x in a) and not getattr(self, "_in_lock", False):
             m_ = next(x for x in a if self.is_mem(x))
             sz, ad = self.mem(m_, i)
+            bits = self.size_of(*a); m = MASK[bits]
+            if op == "xchg":
+                r_ = a[1] if m_ == a[0] else a[0]
+                return "{uint64_t t_=x64_xchg%d(%s,%s); %s}" % (bits, ad, self.rd(r_, i, bits), self.wr(r_, i, "t_", bits))
+            if op == "xadd":
+                return "{uint64_t t_=x64_add%d(%s,%s); %s}" % (bits, ad, self.rd(a[1], i, bits), self.wr(a[1], i, "t_", bits))
+            if op == "cmpxchg":
+                return "{uint64_t d_=x64_cas%d(%s,rax,%s); if((d_&%s)==(rax&%s)) zf=1; else {zf=0; %s}}" % (
+                    bits, ad, self.rd(a[1], i, bits), m, m, self.wr("eax" if bits == 32 else "rax", i, "d_", bits))
+            # add/sub/inc/dec/or/and: el C de la instruccion normal, con la lectura cambiada por la operacion atomica y sin la escritura
             self._in_lock = True
             try:
                 body = self.tr(i, k)
             finally:
                 self._in_lock = False
-            return "{uint32_t l_=x64_lock(%s); %s x64_unlock(l_);}" % (ad, body)
+            v = self.rd(a[1], i, bits) if len(a) > 1 else "1"
+            fn, v = {"add": ("add", v), "inc": ("add", v), "sub": ("add", "0-(uint64_t)(%s)" % v), "dec": ("add", "0-(uint64_t)1"),
+                     "or": ("or", v), "and": ("and", v)}[op]
+            p = r"M%d\((?:\(uint64_t\)\()?%s\)?\)" % (bits, re.escape(ad[len("(uint64_t)("):-1] if ad.startswith("(uint64_t)(") else ad))
+            body, n1 = re.subn(p + r"=\(uint%d_t\)\(r_\);" % bits, "", body)
+            body, n2 = re.subn(p, lambda _: "x64_%s%d(%s,%s)" % (fn, bits, ad, v), body)
+            assert n1 == 1 and n2 == 1, (i.a, op, n1, n2, body)
+            return body
         if op in ("mov", "movabs"):
             bits = self.size_of(a[0], a[1])
             if op == "movabs" or (bits == 64 and re.match(r"^0x[0-9a-f]+$", a[1])):
