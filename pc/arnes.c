@@ -42,6 +42,7 @@ void nb_guest_entry(void);
 static __thread uint64_t t_gsp;      /* rsp del juego en la llamada nativa en curso (0: ninguna) */
 static __thread uint8_t *t_stack;    /* pila del juego de este hilo */
 static __thread uint64_t t_ntarget;  /* destino nativo pendiente */
+static __thread struct x64_hilo t_hilo;   /* estado del codigo traducido de este hilo (parametro H) */
 static uint8_t *tls_tmpl; static size_t tls_raw, tls_zero; static uint64_t *tls_cbs;
 
 static void run_tls_callbacks(uint32_t reason);
@@ -64,7 +65,7 @@ static void ensure_thread(int main_thread) {
     *(uint64_t *)(teb + 0x48) = GetCurrentThreadId();
     *(uint64_t *)(teb + 0x58) = (uint64_t)tlsarr;               /* ThreadLocalStoragePointer */
     *(uint64_t *)(teb + 0x60) = __readgsqword(0x60);            /* PEB real */
-    g_teb = (GADDR)teb;
+    t_hilo.teb = (GADDR)teb;
     { LONG k = InterlockedIncrement(&g_nhilos) - 1;
       if (k < 128) { g_hilos[k].tid = GetCurrentThreadId(); g_hilos[k].tr = g_traza; g_hilos[k].n = &g_traza_n; } }
     if (!main_thread) run_tls_callbacks(DLL_THREAD_ATTACH);
@@ -234,7 +235,7 @@ static void despues_de_swap(void) {
 }
 
 /* ---------------- llamada del juego a una funcion nativa ---------------- */
-static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t call_native_with(uint64_t target, X64_P) {
     struct nblk b;
     if (target < 0x10000) {
         uint64_t ra = M64(rsp);
@@ -243,7 +244,7 @@ static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_
         bench_fatal();
     }
     b.gpr[0] = rcx; b.gpr[1] = rdx; b.gpr[2] = r8; b.gpr[3] = r9;
-    memcpy(b.x, g_x, sizeof b.x);
+    { double xa[4] = { xa0, xa1, xa2, xa3 }; for (int i = 0; i < 4; i++) { memcpy(&b.x[i].u64[0], &xa[i], 8); b.x[i].u64[1] = 0; } }
     for (int i = 0; i < 16; i++) b.stk[i] = M64(rsp + 0x28 + 8 * i);
     b.target = target; contar_nativa(target);
     if (!g_swap) resolver_swap();
@@ -259,8 +260,8 @@ static uint64_t call_native_with(uint64_t target, GSP rsp, uint64_t rcx, uint64_
     g_x[0] = b.x[0];
     return b.ret;
 }
-static uint64_t call_native(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
-    return call_native_with(t_ntarget, rsp, rcx, rdx, r8, r9);
+static uint64_t call_native(X64_P) {
+    return call_native_with(t_ntarget, rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
 
 /* funciones del sistema que hay que emular (direccion real -> version propia) */
@@ -270,30 +271,30 @@ static uint64_t real_of(const char *name);
 #define ARG5 M64(rsp + 0x28)
 #define ARG6 M64(rsp + 0x30)
 
-static uint64_t o_GetModuleHandleW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_GetModuleHandleW(X64_P) {
     if (!rcx) return g_img;
-    return call_native_with(real_of("GetModuleHandleW"), rsp, rcx, rdx, r8, r9);
+    return call_native_with(real_of("GetModuleHandleW"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static uint64_t o_GetModuleHandleExW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_GetModuleHandleExW(X64_P) {
     if ((!rdx && !(rcx & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)) || ((rcx & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && INIMG(rdx))) {
         if (r8) { M64(r8) = g_img; }
         return 1;
     }
-    return call_native_with(real_of("GetModuleHandleExW"), rsp, rcx, rdx, r8, r9);
+    return call_native_with(real_of("GetModuleHandleExW"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static uint64_t o_GetModuleFileNameW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
-    if (rcx && rcx != g_img) return call_native_with(real_of("GetModuleFileNameW"), rsp, rcx, rdx, r8, r9);
+static uint64_t o_GetModuleFileNameW(X64_P) {
+    if (rcx && rcx != g_img) return call_native_with(real_of("GetModuleFileNameW"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
     size_t n = wcslen(g_exe_path);
     if (r8 == 0) return 0;
     size_t c = n < r8 ? n : r8 - 1;
     memcpy((void *)HP(rdx), g_exe_path, c * 2); ((WCHAR *)HP(rdx))[c] = 0;
     return c;
 }
-static uint64_t o_RtlPcToFileHeader(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_RtlPcToFileHeader(X64_P) {
     if (INIMG(rcx)) { M64(rdx) = g_img; return g_img; }
-    return call_native_with(real_of("RtlPcToFileHeader"), rsp, rcx, rdx, r8, r9);
+    return call_native_with(real_of("RtlPcToFileHeader"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static uint64_t o_RtlCaptureContext(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_RtlCaptureContext(X64_P) {
     CONTEXT *c = (CONTEXT *)HP(rcx);
     RtlCaptureContext(c);                       /* rellena segmentos, flags y MXCSR */
     c->Rip = M64(rsp); c->Rsp = rsp + 8;        /* vista del juego: vuelta a la funcion que llamo */
@@ -302,7 +303,7 @@ static uint64_t o_RtlCaptureContext(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_
     c->R12 = g_cs[4]; c->R13 = g_cs[5]; c->R14 = g_cs[6]; c->R15 = g_cs[7];
     return 0;
 }
-static uint64_t o_CreateThread(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_CreateThread(X64_P) {
     /* el codigo traducido usa mas pila C que el original: reserva 64 MB por hilo */
     uint64_t flags = ARG5, tid = ARG6;
     HANDLE h = CreateThread((LPSECURITY_ATTRIBUTES)HP(rcx), 64u << 20, (LPTHREAD_START_ROUTINE)HP(r8), (void *)HP(r9),
@@ -320,19 +321,19 @@ static void dump_guest_stack(GSP rsp, int n) {
         if (INIMG(v) && v - g_img >= 0x1000) { bench_log("    [pila+0x%03X] rva 0x%llX\n", 8 * i, (unsigned long long)(v - g_img)); k++; }
     }
 }
-static uint64_t o_IsProcessorFeaturePresent(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_IsProcessorFeaturePresent(X64_P) {
     if ((uint32_t)rcx == 0x17) { bench_log("[error] __report_gsfailure (cookie de pila): pila del juego\n"); dump_guest_stack(rsp, 16); }
-    return call_native_with(real_of("IsProcessorFeaturePresent"), rsp, rcx, rdx, r8, r9);
+    return call_native_with(real_of("IsProcessorFeaturePresent"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static uint64_t o_AddVectoredExceptionHandler(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_AddVectoredExceptionHandler(X64_P) {
     /* el manejador del arnes debe ir siempre primero (desvia los saltos nativos a la imagen) */
     bench_log("[veh] el juego registra un manejador en rva 0x%llX (primero=%llu): se pone detras\n",
               (unsigned long long)(INIMG(rdx) ? rdx - g_img : rdx), (unsigned long long)rcx);
-    return call_native_with(real_of("AddVectoredExceptionHandler"), rsp, 0, rdx, r8, r9);
+    return call_native_with(real_of("AddVectoredExceptionHandler"), rsp, H, 0, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static uint64_t o_SetUnhandledExceptionFilter(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
+static uint64_t o_SetUnhandledExceptionFilter(X64_P) {
     bench_log("[veh] SetUnhandledExceptionFilter rva 0x%llX\n", (unsigned long long)(INIMG(rcx) ? rcx - g_img : rcx));
-    return call_native_with(real_of("SetUnhandledExceptionFilter"), rsp, rcx, rdx, r8, r9);
+    return call_native_with(real_of("SetUnhandledExceptionFilter"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
 static DWORD WINAPI vigia(void *p) {
     (void)p;
@@ -354,24 +355,24 @@ static DWORD WINAPI vigia(void *p) {
     }
     return 0;
 }
-static uint64_t o_LoadLibraryExW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
-    uint64_t r = call_native_with(real_of("LoadLibraryExW"), rsp, rcx, rdx, r8, r9);
+static uint64_t o_LoadLibraryExW(X64_P) {
+    uint64_t r = call_native_with(real_of("LoadLibraryExW"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
     bench_log("[dll] LoadLibraryExW \"%ls\" flags 0x%llX -> %p\n", (WCHAR *)HP(rcx), (unsigned long long)r8, (void *)r);
     return r;
 }
-static uint64_t o_LoadLibraryW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
-    uint64_t r = call_native_with(real_of("LoadLibraryW"), rsp, rcx, rdx, r8, r9);
+static uint64_t o_LoadLibraryW(X64_P) {
+    uint64_t r = call_native_with(real_of("LoadLibraryW"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
     bench_log("[dll] LoadLibraryW \"%ls\" -> %p\n", (WCHAR *)HP(rcx), (void *)r);
     return r;
 }
-static uint64_t o_LoadLibraryA(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {
-    uint64_t r = call_native_with(real_of("LoadLibraryA"), rsp, rcx, rdx, r8, r9);
+static uint64_t o_LoadLibraryA(X64_P) {
+    uint64_t r = call_native_with(real_of("LoadLibraryA"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
     bench_log("[dll] LoadLibraryA \"%s\" -> %p\n", (char *)HP(rcx), (void *)r);
     return r;
 }
 static WCHAR *g_cmdw; static char *g_cmda;   /* linea de comandos que ve el juego: "Carrion.exe" args */
-static uint64_t o_GetCommandLineW(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { return (uint64_t)g_cmdw; }
-static uint64_t o_GetCommandLineA(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) { return (uint64_t)g_cmda; }
+static uint64_t o_GetCommandLineW(X64_P) { return (uint64_t)g_cmdw; }
+static uint64_t o_GetCommandLineA(X64_P) { return (uint64_t)g_cmda; }
 
 static const struct { const char *name; xfn fn; } OVR_TAB[] = {
     { "IsProcessorFeaturePresent", o_IsProcessorFeaturePresent }, { "AddVectoredExceptionHandler", o_AddVectoredExceptionHandler },
@@ -401,10 +402,10 @@ uint64_t nb_guest_enter_c(struct nblk *b, uint64_t ret_nativa) {
     for (int i = 0; i < 4; i++) M64(rsp + 8 + 8 * i) = 0;
     for (int i = 0; i < 16; i++) M64(rsp + 0x28 + 8 * i) = b->stk[i];
     uint64_t save_gsp = t_gsp; t_gsp = rsp;
+    struct x64_hilo *H = &t_hilo;
     memcpy(g_cs, b->cs, sizeof b->cs);
-    memcpy(g_x, b->x, sizeof b->x);
     xfn f = x64_dispatch(b->target);
-    uint64_t r = f(rsp, b->gpr[0], b->gpr[1], b->gpr[2], b->gpr[3]);
+    uint64_t r = f(rsp, H, b->gpr[0], b->gpr[1], b->gpr[2], b->gpr[3], b->x[0].d[0], b->x[1].d[0], b->x[2].d[0], b->x[3].d[0]);
     memcpy(b->cs, g_cs, sizeof b->cs);
     b->x[0] = g_x[0];
     t_gsp = save_gsp;
@@ -456,7 +457,7 @@ static void run_tls_callbacks(uint32_t reason) {
     for (uint64_t *p = tls_cbs; *p; p++) {
         bench_log("[tls] callback rva 0x%llX motivo %u\n", (unsigned long long)(*p - g_img), reason);
         uint64_t rsp = ((uint64_t)(t_stack + GSTACK - 0x200) & ~15ull) - 8;
-        x64_dispatch(*p)(rsp, g_img, reason, 0, 0);
+        x64_dispatch(*p)(rsp, &t_hilo, g_img, reason, 0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -535,7 +536,7 @@ int wmain(int argc, WCHAR **argv) {
     bench_log("[arnes] entrando en el punto de entrada (rva 0x%X)\n", ENTRY_RVA);
     uint64_t rsp = ((uint64_t)(t_stack + GSTACK - 0x200) & ~15ull) - 8;
     M64(rsp) = 0;
-    uint64_t r = x64_dispatch(g_img + ENTRY_RVA)(rsp, 0, 0, 0, 0);
+    uint64_t r = x64_dispatch(g_img + ENTRY_RVA)(rsp, &t_hilo, 0, 0, 0, 0, 0, 0, 0, 0);
     bench_log("[arnes] el punto de entrada volvio: %llu\n", (unsigned long long)r);
     return (int)r;
 }

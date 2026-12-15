@@ -45,14 +45,20 @@ typedef uint32_t GADDR;
 #define MF64(a) (((PF64*)HP(a))->v)
 #define MV(a)   (((PV*)HP(a))->v)
 
-typedef uint64_t (*xfn)(GSP, uint64_t, uint64_t, uint64_t, uint64_t);
+struct x64_hilo;
+/* firma de toda funcion traducida: rsp, hilo, rcx, rdx, r8, r9 y xmm0-3 (los 64 bits bajos, como double: en ARM, d0-d3) */
+#define X64_P GSP rsp, struct x64_hilo *H, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, double xa0, double xa1, double xa2, double xa3
+typedef uint64_t (*xfn)(GSP, struct x64_hilo *, uint64_t, uint64_t, uint64_t, uint64_t, double, double, double, double);
 struct x64_ent { uint32_t rva; xfn fn; };
 extern GADDR g_img;             /* base donde se cargo la imagen */
 extern uint32_t g_img_size;     /* tamano de la imagen en memoria */
-extern X64_TLS GADDR g_teb;     /* bloque del hilo (gs:) */
-extern X64_TLS uint64_t g_cs[9];   /* [8]: epoca del GC (sube al entrar en el runtime que puede llegar al GC) */   /* registros conservados, visibles para el GC */
-extern X64_TLS X128 g_x[4];        /* xmm0-3 de entrada / xmm0 de salida */
-extern X64_TLS uint64_t g_ain[3];  /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
+/* Estado de cada hilo del juego: llega a cada funcion traducida como parametro H (en ARM va en r1, que estaba libre:
+   rcx de 64 bits empieza en r2). Medido el 15-12 en la Vita: __thread de vitasdk es emulado y TPIDRURO es lento. */
+struct x64_hilo { uint64_t cs[9]; uint64_t ain[3]; X128 x[4]; GADDR teb; };
+#define g_cs (H->cs)      /* registros conservados, visibles para el GC; [8]: epoca del GC (solo con X64C_EPOCA) */
+#define g_ain (H->ain)    /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
+#define g_x (H->x)        /* xmm0 de salida (los de entrada van como parametros xa0-xa3) */
+#define g_teb (H->teb)    /* bloque del hilo (gs:) */
 xfn x64_dispatch(uint64_t guest_addr);
 extern const struct x64_ent x64_table[];
 extern const unsigned x64_table_n;
@@ -92,7 +98,7 @@ extern X64_TLS uint32_t g_traza_n;
 #define X64_ENTRY(r, s, c) ((void)0)
 #endif
 #define DISPATCH(t) x64_dispatch_fast(t)
-#define TAILJMP(t) x64_dispatch_fast(t)(rsp, rcx, rdx, r8, r9)
+#define TAILJMP(t, a0, a1, a2, a3) x64_dispatch_fast(t)(rsp, H, rcx, rdx, r8, r9, a0, a1, a2, a3)
 #define UNIMPL(a) x64_unimpl(a)
 #define TRAP(a) x64_trap(a)
 #define CLOBBER() ((void)0)
@@ -110,6 +116,12 @@ static inline uint32_t BITS32(float f) { union { float f; uint32_t u; } t = { .f
 static inline uint64_t BITS64(double d) { union { double d; uint64_t u; } t = { .d = d }; return t.u; }
 static inline float FB32(uint32_t u) { union { float f; uint32_t u; } t = { .u = u }; return t.f; }
 static inline double FB64(uint64_t u) { union { double d; uint64_t u; } t = { .u = u }; return t.d; }
+/* xmm como argumento: los 64 bits bajos viajan como double */
+#define XA_D(d) (d)
+#define XA_F(f) FB64((uint64_t)BITS32(f))
+#define XA_V(v) FB64((v).u64[0])
+#define XF_A(a) FB32((uint32_t)BITS64(a))
+static inline X128 XV_A(double a) { X128 r; r.u64[0] = BITS64(a); r.u64[1] = 0; return r; }
 #define F32XOR(a, m) FB32(BITS32(a) ^ (uint32_t)(m))
 #define F32AND(a, m) FB32(BITS32(a) & (uint32_t)(m))
 #define F32OR(a, m) FB32(BITS32(a) | (uint32_t)(m))

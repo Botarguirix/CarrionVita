@@ -319,14 +319,14 @@ class Fn:
             st = " ".join("g_cs[%d]=%s;" % (k, r) for k, r in enumerate(CALLEE) if cv[1] >> RIDX[r] & 1)
             ld = " ".join("%s=g_cs[%d];" % (r, k) for k, r in enumerate(CALLEE) if cv[2] >> RIDX[r] & 1)
             if cv[0] == "L":
-                return "M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); %s @XIN@" % (ret, ain, st, fn, ld)
-            return "M64(rsp-8)=%s; %s%s @CSPILL@ @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); @CFILL@ %s @XIN@" % (ret, ain, st, fn, ld)
+                return "M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,H,rcx,rdx,r8,r9@XA@); %s @XIN@" % (ret, ain, st, fn, ld)
+            return "M64(rsp-8)=%s; %s%s @CSPILL@ @XOUT@ rax=%s(rsp-8,H,rcx,rdx,r8,r9@XA@); @CFILL@ %s @XIN@" % (ret, ain, st, fn, ld)
         ain = self.ain_store(direct_rva)
         # ayudantes del runtime (.text): convenciones propias (RhpByRefAssignRef lee y avanza rsi/rdi): pasar todos
         sp = "@CSPILLALL@" if (direct_rva is not None and direct_rva < self.pe.managed_start()) or self.b < self.pe.managed_start() else "@CSPILL@"
         if direct_rva is None:
-            return ("{uint64_t t_=%s; M64(rsp-8)=%s; %s%s @XOUT@ rax=DISPATCH(t_)(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@}" % (target_expr, ret, ain, sp))
-        return ("M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,rcx,rdx,r8,r9); @CFILL@ @XIN@" % (ret, ain, sp, fn))
+            return ("{uint64_t t_=%s; M64(rsp-8)=%s; %s%s @XOUT@ rax=DISPATCH(t_)(rsp-8,H,rcx,rdx,r8,r9@XA@); @CFILL@ @XIN@}" % (target_expr, ret, ain, sp))
+        return ("M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,H,rcx,rdx,r8,r9@XA@); @CFILL@ @XIN@" % (ret, ain, sp, fn))
 
     def ain_store(self, direct_rva):
         """rax/r10/r11 como entradas implicitas: __chkstk (rax), despacho CFG (rax), despacho de interfaces (r11),
@@ -400,14 +400,26 @@ class Fn:
     def emit(self, body):
         name = "f_%X" % self.b
         xa = [n for n in sorted(self.xmm_used) if n < 4]
-        xout = " ".join("%s=x%d;" % (self.xv(n), n) for n in xa)
+        def xarg(n):
+            if n not in self.xmm_used: return "xa%d" % n          # no lo toca: pasa el que recibio
+            md = self.xmode.get(n)
+            return {"f32": "XA_F(x%d)", "f64": "(x%d)"}.get(md, "XA_V(x%d)") % n
+        xargs = "," + ",".join(xarg(n) for n in range(4))
+        # xmm0 de vuelta en g_x[0]; si la funcion no toca xmm0, vuelve el que recibio salvo que antes haya llamado a otra
+        if 0 in self.xmm_used: xret = "%s=x0;" % self.xv(0); xret_ent = ""
+        else:
+            nc, mc = calls_before(self)
+            rets = [k for k, x in enumerate(self.ins) if x.op == "ret"]
+            mixed = any(nc[k] and mc[k] for k in rets)
+            xret_ent = " g_x[0].u64[0]=BITS64(xa0);" if mixed else ""
+            xret = {k: ("g_x[0].u64[0]=BITS64(xa0);" if (nc[k] and not mixed) else "") for k in rets}
         xin = ("x0=%s;" % self.xv(0)) if 0 in self.xmm_used else ""
         self.used.add("rax")
         last = self.ins[-1] if self.ins else None
         falls = last is not None and last.op not in ("ret", "jmp", "int3") and not last.op.startswith("ud")
         fall_ain = self.ain_store(self.e) if falls else ""      # antes de declarar: puede usar r10/r11
         regs =[r for r in R64 if r in self.used and r not in ("rsp", "rcx", "rdx", "r8", "r9")]
-        o = ["uint64_t %s(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {" % name]
+        o = ["uint64_t %s(X64_P) {" % name]
         spill = " ".join("g_cs[%d]=%s;" % (i, r) for i, r in enumerate(CALLEE) if r in self.used)
         live_in, live_out = liveness(self)
         nb = []
@@ -426,8 +438,9 @@ class Fn:
                 if lv and EPOCA: self.need_ep = True
                 c = c.replace("@CSPILL@", " ".join(["g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv] + (["ep_=g_cs[8];"] if lv else [])))
                 c = c.replace("@CFILL@", ("if(__builtin_expect(g_cs[8]!=ep_,0)){%s}" % " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv)) if lv else "")
-            c = c.replace("@XOUT@", xout).replace("@XIN@", xin)
-            nb.append((a_, c.replace("@SPILL@", spill + " " + xout if xout else spill)))
+            c = c.replace("@XOUT@", "").replace("@XIN@", xin).replace("@XA@", xargs)
+            c = c.replace("@XRET@", xret if isinstance(xret, str) else xret.get(k_, ""))
+            nb.append((a_, c.replace("@SPILL@", spill)))
         body = nb
         entry_live = live_in[0] if live_in else 0
         def init(r):
@@ -437,10 +450,11 @@ class Fn:
         if regs: o.append("  uint64_t %s;" % ", ".join(init(r) for r in regs))
         o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);%s%s" % (self.b,
                  " uint64_t ep_;" if getattr(self, "need_ep", False) else "",
-                 " g_cs[8]++;" if self.b < self.pe.managed_start() and self.b not in CONV else ""))   # runtime que puede llegar al GC
+                 " g_cs[8]++;" if self.b < self.pe.managed_start() and self.b not in CONV else "") + xret_ent)   # runtime que puede llegar al GC
         for ty, md in (("X128", None), ("float", "f32"), ("double", "f64")):
             ns = [n for n in sorted(self.xmm_used) if self.xmode.get(n) == md]
-            if ns: o.append("  %s %s;" % (ty, ", ".join(("x%d=%s" % (n, self.xv(n))) if n < 4 else ("x%d" % n) for n in ns)))
+            ini = {None: "XV_A(xa%d)", "f32": "XF_A(xa%d)", "f64": "(xa%d)"}[md]
+            if ns: o.append("  %s %s;" % (ty, ", ".join(("x%d=%s" % (n, ini % n)) if n < 4 else ("x%d" % n) for n in ns)))
         for a, c in body:
             if a in self.labels: o.append("L_%X:;" % a)
             o.append("  " + c)
@@ -448,11 +462,11 @@ class Fn:
             ain = fall_ain
             if self.e in self.fnset:
                 self.ext.add("f_%X" % self.e)
-                o.append("  {%s%s %s return f_%X(rsp,rcx,rdx,r8,r9);}" % (ain, spill, xout, self.e))
+                o.append("  {%s%s return f_%X(rsp,H,rcx,rdx,r8,r9%s);}" % (ain, spill, self.e, xargs))
             else:
-                o.append("  {%s%s %s return TAILJMP(%s);}" % (ain, spill, xout, self.img(IMGBASE + self.e)))  # cae en la funcion siguiente
+                o.append("  {%s%s return TAILJMP(%s%s);}" % (ain, spill, self.img(IMGBASE + self.e), xargs))  # cae en la funcion siguiente
         else:
-            o.append("  " + "{%s %s return rax;}" % (spill, xout))
+            o.append("  " + "{%s %s return rax;}" % (spill, xret if isinstance(xret, str) else ""))
         o.append("}")
         return "\n".join(o)
 
@@ -465,8 +479,8 @@ class Fn:
         if rva in self.fnset:
             self.ext.add(fn)
             self.used.update(["rcx", "rdx", "r8", "r9", "rsp"])
-            return "{%s@SPILL@ return %s(rsp,rcx,rdx,r8,r9);}" % (self.ain_store(rva), fn)
-        return "{%s@SPILL@ return TAILJMP(%s);}" % (self.ain_store(None), self.img(a))
+            return "{%s@SPILL@ return %s(rsp,H,rcx,rdx,r8,r9@XA@);}" % (self.ain_store(rva), fn)
+        return "{%s@SPILL@ return TAILJMP(%s@XA@);}" % (self.ain_store(None), self.img(a))
 
     def switch_table(self, k, reg):
         """Patron: lea rT,[rip+T]; mov eT,[rT+rI*4]; lea rB,[rip+B]; add rT,rB; jmp rT"""
@@ -515,7 +529,7 @@ class Fn:
         for t in targets: self.labels.add(t)
         self.sw_targets[self.ins[k].a] = sorted(set(targets))
         self.used.add(ALIAS[reg][0])
-        return "switch ((uint32_t)(%s - (uint64_t)g_img)) { %s default: {@SPILL@ return TAILJMP(%s);} }" % (ALIAS[reg][0], cases, ALIAS[reg][0])
+        return "switch ((uint32_t)(%s - (uint64_t)g_img)) { %s default: {@SPILL@ return TAILJMP(%s@XA@);} }" % (ALIAS[reg][0], cases, ALIAS[reg][0])
 
     def is_guard(self, t, i):
         g = self.pe.guard_dispatch()
@@ -748,10 +762,10 @@ class Fn:
             if t in ALIAS:
                 s = self.switch_table(k, t)
                 if s: return s
-                return "{%s@SPILL@ return TAILJMP(%s);}" % (self.ain_store(None), self.reg(t))
-            if self.is_guard(t, i): return "{%s@SPILL@ return TAILJMP(rax);}" % self.ain_store(None)
+                return "{%s@SPILL@ return TAILJMP(%s@XA@);}" % (self.ain_store(None), self.reg(t))
+            if self.is_guard(t, i): return "{%s@SPILL@ return TAILJMP(rax@XA@);}" % self.ain_store(None)
             sz, ad = self.mem(t, i)
-            return "{uint64_t t_=M64(%s); %s@SPILL@ return TAILJMP(t_);}" % (ad, self.ain_store(None))
+            return "{uint64_t t_=M64(%s); %s@SPILL@ return TAILJMP(t_@XA@);}" % (ad, self.ain_store(None))
         if op.startswith("j") and op[1:] in CC:
             return "if(%s){%s}" % (CC[op[1:]], self.jt(int(a[0], 16)))
         if op == "call":
@@ -765,7 +779,7 @@ class Fn:
             sz, ad = self.mem(t, i)
             return self.emit_call("M64(%s)" % ad, None, i)
         if op == "ret":
-            return "{@SPILL@ return rax;}"
+            return "{@SPILL@ @XRET@ return rax;}"
         if op in ("bt",):
             bits = self.size_of(a[0], a[1])
             return "cf=(%s>>(%s&%d))&1;" % (self.rd(a[0], i, bits), self.rd(a[1], i, bits), bits - 1)
@@ -988,6 +1002,34 @@ def use_def(fn, i):
     return uses, defs
 
 
+def calls_before(fn):
+    """Por instruccion: (puede llegar sin haber llamado a nada, puede llegar tras una llamada)."""
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    succ = []
+    for k, x in enumerate(ins):
+        t = x.args[0] if x.args else ""; s_ = []
+        if x.op in ("ret", "int3"): pass
+        elif x.op == "jmp":
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            for tt in fn.sw_targets.get(x.a, []):
+                if tt in idx: s_.append(idx[tt])
+        elif x.op.startswith("j") and x.op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            if k + 1 < n: s_.append(k + 1)
+        elif k + 1 < n: s_.append(k + 1)
+        succ.append(s_)
+    nc = [False] * n; mc = [False] * n
+    if n: nc[0] = True
+    work = list(range(n))
+    while work:
+        k = work.pop()
+        a_ = nc[k] and ins[k].op != "call"; b_ = mc[k] or (ins[k].op == "call" and (nc[k] or mc[k]))
+        for s_ in succ[k]:
+            if (a_ and not nc[s_]) or (b_ and not mc[s_]):
+                nc[s_] |= a_; mc[s_] |= b_; work.append(s_)
+    return nc, mc
+
+
 def liveness(fn, ret_mask=None):
     ins = fn.ins; n = len(ins)
     idx = {x.a: k for k, x in enumerate(ins)}
@@ -1126,7 +1168,7 @@ def all_funcs(pe, dis):
 INTRINSICS = {
     # fmod(double x, double y): xmm0, xmm1 -> xmm0. La fmod de C es exacta (IEEE), igual que fprem.
     0x82890: ("4881ecb8000000660f7f742450", "fmod",
-              "  g_x[0].d[0]=fmod(g_x[0].d[0], g_x[1].d[0]); g_x[0].u64[1]=0; return 0;"),
+              "  g_x[0].d[0]=fmod(xa0, xa1); g_x[0].u64[1]=0; return 0;"),
 }
 
 
@@ -1136,7 +1178,7 @@ def intrinsic(pe, b):
     sig, name, body = it
     o = pe.off(b)
     if o is None or pe.d[o:o + len(sig) // 2].hex() != sig: return None
-    return "uint64_t f_%X(GSP rsp, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9) {  /* %s de la CRT */\n%s\n}" % (b, name, body)
+    return "uint64_t f_%X(X64_P) {  /* %s de la CRT */\n%s\n}" % (b, name, body)
 
 
 EPOCA = bool(os.environ.get("X64C_EPOCA"))
@@ -1242,14 +1284,14 @@ def main():
         n = sum(1 for x in ins if x.op not in ("nop", "int3"))
         stats["funcs"] += 1; stats["ins"] += n; xbytes += e - b
         stats["unimpl"] += sum(fn.unimpl.values()); unimpl.update(fn.unimpl)
-        decls = "".join("uint64_t %s(GSP,uint64_t,uint64_t,uint64_t,uint64_t);\n" % x for x in sorted(fn.ext) if x != "f_%X" % b)
+        decls = "".join("uint64_t %s(X64_P);\n" % x for x in sorted(fn.ext) if x != "f_%X" % b)
         cur.append(decls + src); cursz += len(src)
         if cursz > maxc: flush()
     flush()
     with open(os.path.join(outd, "dispatch_table.c"), "w") as f:
         done = [b for b, e in pick if by.get(b)]
         f.write('#include "x64rt.h"\n')
-        for b in done: f.write("uint64_t f_%X(GSP,uint64_t,uint64_t,uint64_t,uint64_t);\n" % b)
+        for b in done: f.write("uint64_t f_%X(X64_P);\n" % b)
         f.write("const struct x64_ent x64_table[] = {\n")
         for b in done: f.write("  {0x%Xu, f_%X},\n" % (b, b))
         f.write("};\nconst unsigned x64_table_n = %d;\n" % len(done))

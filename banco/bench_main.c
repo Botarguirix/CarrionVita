@@ -51,7 +51,8 @@ static uint32_t g_stack_top;
 static uint64_t call4(uint32_t rva, uint64_t a, uint64_t b, uint64_t c) {
     uint32_t rsp = g_stack_top - 0x100 - 8;
     M64(rsp) = 0xDEAD0000ull; /* direccion de retorno ficticia */
-    return x64_dispatch(g_img + rva)(rsp, a, b, c, 0);
+    static struct x64_hilo hilo;
+    return x64_dispatch(g_img + rva)(rsp, &hilo, a, b, c, 0, 0, 0, 0, 0);
 }
 
 int main(void) {
