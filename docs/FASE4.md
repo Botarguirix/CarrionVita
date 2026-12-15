@@ -6,7 +6,7 @@ Leyenda: ✅ medido · ⚠️ estimación o sin probar · 🖥️ solo en el PC.
 | Paso | Qué | Hecho cuando |
 |---|---|---|
 | 4a | Inventario de las funciones de Windows que llama el juego | Lista cerrada con el número de llamadas de cada una |
-| 4b | Capa propia `win32mini.c` sobre una interfaz `os_*` pequeña, probada en el arnés (SDL, OpenGL y FMOD siguen siendo los reales) | Menú y 2 niveles sin `kernel32` real |
+| 4b | Capa propia `win32mini.c` sobre una interfaz `os_*` pequeña, probada en el arnés (SDL, OpenGL y FMOD siguen siendo los reales) | ✅ 🖥️ Menú y 2 niveles sin `kernel32` real |
 | 4c | Excepciones y desenrollado de pila sin `ntdll` | Excepciones capturadas y sin capturar, sin `Rtl*` de Windows |
 | 4d | Recolector de basura (GC) sin suspender hilos | 10 min en jungle con 12 hilos sin fallos, con el coste medido |
 | 4e | Hilos a presión: 385 instrucciones `lock`, eventos, semáforos | Prueba de estrés limpia |
@@ -34,6 +34,25 @@ Otras DLL que habrá que sustituir: SDL2 (25 000–48 000 llamadas), FMOD Studio
 **Límites:** son 3 ejecuciones. No cubren guardar partida, combate ni final de nivel, así que las funciones de guardado (`FindFirstFile`, `FlushFileBuffers`…) pueden hacer falta aunque salgan como «nunca».
 
 **Vigilancia de escrituras (`GetWriteWatch`):** el GC la usa al recolectar en segundo plano para saber qué páginas cambiaron. La comprobación que hace al arrancar (`0x4D1F0`) reserva memoria con `MEM_WRITE_WATCH`. ⚠️ Si la capa rechaza esa reserva, el runtime debería desactivar la recolección en segundo plano; hay que probarlo en 4b.
+
+## 4b · Capa propia ✅ 🖥️
+`runtime/win32mini.c` da las funciones de Windows que usa el juego y se apoya solo en `runtime/os.h`. En el PC lo implementa `os_windows.c`; para la Vita habrá que escribir otro (4f). Se activa con `CARRION_CAPA=1`.
+
+De las 143 importaciones, la capa resuelve 118. Otras 20 no están hechas y el juego no las ha llamado en estas pruebas. **5 siguen siendo las de Windows:** `RtlVirtualUnwind`, `RtlLookupFunctionEntry`, `RtlCaptureContext`, `RtlUnwindEx` y `RaiseException` (4c). SDL, OpenGL, FMOD y `steam_api` también son los reales.
+
+| Prueba (60 fps, 4 núcleos declarados, 256 MiB declarados) | Duración | Errores | Parada máxima del GC | Memoria del GC: máximo reservado / entregado |
+|---|---|---|---|---|
+| jungle | 80 s | 0 | 1,0 ms | 160 / 147 MiB |
+| overworld | 600 s | 0 | 1,0 ms | 217 / 213 MiB, estable |
+
+- **Reserva inicial:** por defecto el GC pide 384 MiB seguidos, imposible en la Vita. `GCSegmentSize` es una variable (`0x1BBA838`) que se puede escribir antes de arrancar; con 16 MiB (`CARRION_GCSEG`) va pidiendo trozos pequeños y los devuelve.
+- **Vigilancia de escrituras:** la capa la rechaza, y el hilo de recolección en segundo plano (`0x371B0`), que con Windows real sí aparece, no se crea.
+- **[RAM-bound] El overworld mantiene unos 200 MiB de objetos.** Bajar la RAM declarada a 128 MiB casi no cambia nada (máximo 210). `CARRION_MONTON=1` los cuenta por tipo: unos 90 MiB son 43.776 grupos iguales (350.208 objetos pequeños de dos tipos y sus arrays) y 48 MiB son arrays de bytes. Con ~60 MiB de código quedan ~120 de los 381 MiB para FMOD, SDL, pilas y lo demás. Los bancos de sonido ocupan 94 MiB en disco. **Hay que recortarlo** (fases 5 y 6).
+- Al cargar se piden y se liberan dos bloques de 56 y 48 MiB. Por tamaño encajan con los dos bancos de FMOD (50,2 y 44,1 MiB), sin confirmar. En la Vita convendría leerlos por partes.
+
+**Sin probar:** guardar y cargar partida con la capa (la búsqueda de archivos no está hecha), y el código x64 que el runtime genera al arrancar (32 KiB de saltos), que en la Vita habrá que emular. `win32mini.c` compila para ARM (32 KiB), pero no se ha ejecutado allí.
+
+Para repetirlo: `pc/probar_capa.ps1 -Nivel overworld -Segundos 90` (`-SinCapa` usa el Windows real).
 
 ## 4c · Reanudar tras un `catch` ✅ 🖥️
 **Fallo encontrado:** en jungle, al minuto, el juego buscó `checkpoint_0` (no existe al entrar con `-level`), lanzó una excepción y la capturó. El arnés se cerraba con «despacho sin destino: rva 0x9A801B». El lanzamiento, la búsqueda y el bloque `catch` ya funcionaban traducidos; faltaba volver a mitad de la función que captura.

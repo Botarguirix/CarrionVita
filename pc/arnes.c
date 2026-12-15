@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include "x64rt.h"
+#include "../runtime/win32mini.h"
 
 /* ---------------- registro ---------------- */
 static FILE *g_log;
@@ -105,6 +106,7 @@ static void contar_llamador(uint64_t t, uint64_t ret) {
 }
 /* nombre "modulo!exportacion+desp" de una direccion nativa */
 static void nombre_nativo(uint64_t a, char *out, size_t n) {
+    if (w32_nombre(a)) { snprintf(out, n, "capa!%s+0x0", w32_nombre(a)); return; }
     HMODULE m = NULL; char mod[MAX_PATH] = "?";
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m) || !m) {
         snprintf(out, n, "0x%llX", (unsigned long long)a); return;
@@ -415,7 +417,36 @@ static uint64_t o_SetUnhandledExceptionFilter(X64_P) {
     bench_log("[veh] SetUnhandledExceptionFilter rva 0x%llX\n", (unsigned long long)(INIMG(rcx) ? rcx - g_img : rcx));
     return call_native_with(real_of("SetUnhandledExceptionFilter"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
-static volatile LONG g_npar, g_hist[8], g_parmax; static int sin_susp(void);
+static volatile LONG g_npar, g_hist[8], g_parmax; static int sin_susp(void); static int con_capa(void);
+/* CARRION_MONTON=1: que hay en el monticulo del GC, por tipo (tabla de metodos). Se lee con el juego en marcha y cuenta
+   tambien la basura aun sin recoger: es una aproximacion. Segmento: +0 fin usado, +0x10 fin reservado, +0x20 primer objeto. */
+static void monton(void) {
+    enum { NT = 4096 }; static struct { uint32_t rva, n; uint64_t b; } t[NT]; memset(t, 0, sizeof t);
+    uint64_t seg = M64(g_img + 0x1BBABA0), n, b, tot = 0; int i = 0, nseg = 0, perdidos = 0;
+    while ((b = w32_reserva(&i, &n))) for (uint64_t s = b; s < b + n; s += seg) {
+        uint64_t fin = M64(s), res = M64(s + 0x10), p = M64(s + 0x20);
+        if (p <= s || p > s + 0x2000 || res <= s || res > b + n || fin < p || fin > res) break;    /* no es un segmento */
+        nseg++; uint64_t ini = p;
+        while (p + 24 <= fin) {
+            uint64_t m = M64(p) & ~7ull;
+            if (m - g_img >= g_img_size - 8) { p += 8; perdidos++; continue; }
+            uint64_t cs = (M16(m + 2) & 0x8000) || M16(m) ? M16(m) : 0, z = M32(m + 4) + cs * M32(p + 8); z = (z + 7) & ~7ull;
+            if (z < 24 || z > fin - p) { p += 8; perdidos++; continue; }
+            uint32_t rva = (uint32_t)(m - g_img), h = (rva >> 3) * 2654435761u >> 20;
+            while (t[h].rva && t[h].rva != rva) h = (h + 1) % NT;
+            t[h].rva = rva; t[h].n++; t[h].b += z;
+            if (z >= 4u << 20) bench_log("    objeto de %.1f MiB, tipo rva 0x%X, elemento %u, %u elementos, empieza por \"%.4s\"\n", z / 1048576.0, rva, (unsigned)cs, M32(p + 8), (char *)HP(p + 16));
+            p += z;
+        }
+        tot += fin - ini;
+    }
+    bench_log("[monton] %d segmentos, %.1f MiB usados, %d palabras sin reconocer\n", nseg, tot / 1048576.0, perdidos);
+    for (int k = 0; k < 14; k++) {
+        int m = 0; for (int j = 1; j < NT; j++) if (t[j].b > t[m].b) m = j;
+        if (!t[m].b) break;
+        bench_log("    tipo rva 0x%-8X elemento %-3u %8u objetos %8.2f MiB\n", t[m].rva, M16(g_img + t[m].rva), t[m].n, t[m].b / 1048576.0); t[m].b = 0;
+    }
+}
 static DWORD WINAPI vigia(void *p) {
     (void)p;
     for (int vuelta = 1;; vuelta++) {
@@ -434,6 +465,7 @@ static DWORD WINAPI vigia(void *p) {
         { extern volatile uint32_t x64_n_catch, x64_n_marcos; bench_log("    excepciones de .NET capturadas: %u; entradas en funciones con catch: %u\n", x64_n_catch, x64_n_marcos); }
         bench_log("    paradas del GC: %ld, max %ld us; <50:%ld <100:%ld <250:%ld <500:%ld <1ms:%ld <5ms:%ld <20ms:%ld mas:%ld%s\n", g_npar, g_parmax,
                   g_hist[0], g_hist[1], g_hist[2], g_hist[3], g_hist[4], g_hist[5], g_hist[6], g_hist[7], sin_susp() ? " (sin SuspendThread)" : "");
+        if (con_capa()) { w32_informe(); if (GetEnvironmentVariableA("CARRION_MONTON", NULL, 0)) monton(); }
         top_nativas(); inventario_volcar();
         if (g_log) fflush(g_log);
     }
@@ -472,7 +504,23 @@ static uint64_t o_SuspendThread(X64_P) {
     if (sin_susp()) { SetLastError(ERROR_ACCESS_DENIED); return 0xFFFFFFFFu; }
     return call_native_with(real_of("SuspendThread"), rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
 }
+/* CARRION_CAPA=1 (fase 4b): las funciones de Windows las da runtime/win32mini.c; siguen reales SDL2, OpenGL, FMOD, steam_api
+   y las de desenrollado (Rtl*, fase 4c). */
+static int con_capa(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_CAPA", b, sizeof b) && b[0] == '1'; } return v; }
+struct x64_hilo *anfitrion_hilo(void) { ensure_thread(0); return &t_hilo; }
+uint64_t anfitrion_ejecuta(uint64_t fn, uint64_t arg) {
+    ensure_thread(0);
+    uint64_t top = t_gsp ? t_gsp - 0x400 : (uint64_t)(t_stack + GSTACK - 0x100), rsp = (top & ~15ull) - 0x100 - 8, save = t_gsp;
+    M64(rsp) = 0; t_gsp = rsp;
+    uint64_t r = x64_dispatch(fn)(rsp, &t_hilo, arg, 0, 0, 0, 0, 0, 0, 0);
+    t_gsp = save; return r;
+}
 static void medir_parada(uint64_t a) {
+    if (!p_flush && con_capa()) {
+        p_susp = w32_direccion("SuspendThread"); p_resume = w32_direccion("ResumeThread"); p_getctx = w32_direccion("GetThreadContext");
+        p_switch = w32_direccion("SwitchToThread"); p_sleep = w32_direccion("SleepEx"); p_glerr = w32_direccion("GetLastError");
+        p_flush = w32_direccion("FlushProcessWriteBuffers");
+    }
     if (!p_flush) {
         HMODULE k = GetModuleHandleA("kernel32.dll");
         p_susp = (uint64_t)GetProcAddress(k, "SuspendThread"); p_resume = (uint64_t)GetProcAddress(k, "ResumeThread");
@@ -507,6 +555,7 @@ static uint64_t real_of(const char *name) {
 
 xfn x64_dispatch_native(uint64_t a) {
     contar_nativa(a); medir_parada(a);
+    { xfn f = w32_resuelve(a); if (f) return f; }
     for (int i = 0; i < g_novr; i++) if (g_ovr[i].addr == a) return g_ovr[i].fn;
     t_ntarget = a;
     return call_native;
@@ -619,8 +668,9 @@ int wmain(int argc, WCHAR **argv) {
     if (!RtlAddFunctionTable((PRUNTIME_FUNCTION)(IMG + dd[3].VirtualAddress), dd[3].Size / 12, g_img))
         bench_log("[aviso] RtlAddFunctionTable fallo\n");
 
+    if (con_capa()) { char u[MAX_PATH * 3]; WideCharToMultiByte(CP_UTF8, 0, g_exe_path, -1, u, sizeof u, NULL, NULL); w32_inicia(u, (const uint16_t *)g_cmdw); }
     /* importaciones: direcciones reales; algunas se emulan */
-    int nimp = 0;
+    int nimp = 0, ncapa = 0, nfalta = 0;
     for (IMAGE_IMPORT_DESCRIPTOR *id = (void *)(IMG + dd[1].VirtualAddress); id->Name; id++) {
         const char *dll = (const char *)(IMG + id->Name);
         HMODULE h = LoadLibraryA(dll);
@@ -631,6 +681,10 @@ int wmain(int argc, WCHAR **argv) {
             const char *nm = (*th >> 63) ? NULL : (const char *)(IMG + (uint32_t)*th + 2);
             FARPROC p = nm ? GetProcAddress(h, nm) : GetProcAddress(h, (LPCSTR)(uintptr_t)(*th & 0xFFFF));
             if (!p) { bench_log("[error] falta %s!%s\n", dll, nm ? nm : "#ordinal"); return 2; }
+            if (con_capa() && nm && strcmp(nm, "RtlVirtualUnwind") && strcmp(nm, "RtlLookupFunctionEntry") && strcmp(nm, "RtlCaptureContext") &&
+                strcmp(nm, "RtlUnwindEx") && strcmp(nm, "RaiseException")) {
+                uint64_t a = w32_direccion(nm); *iat = a ? a : w32_direccion_falta(nm); nimp++; ncapa += a != 0; nfalta += !a; continue;
+            }
             *iat = (uint64_t)p; nimp++; if (nm) simbolo_pedido((uint64_t)p, dll, nm, 'I');
             if (nm) for (unsigned k = 0; k < sizeof OVR_TAB / sizeof *OVR_TAB; k++)
                 if (!strcmp(nm, OVR_TAB[k].name)) g_ovr[g_novr++] = (struct ovr){ (uint64_t)p, OVR_TAB[k].fn, OVR_TAB[k].name };
@@ -639,6 +693,10 @@ int wmain(int argc, WCHAR **argv) {
     bench_log("[arnes] imagen en 0x%llX, %d importaciones (%d emuladas), %u funciones traducidas\n",
               (unsigned long long)g_img, nimp, g_novr, x64_table_n);
 
+    if (con_capa()) bench_log("[arnes] capa propia: %d importaciones, %d sin hacer, %d de Windows (desenrollado)\n", ncapa, nfalta, nimp - ncapa - nfalta);
+    /* Ajustes del GC (GCConfig de CoreRT): el runtime solo los toca si la configuracion los da, asi que basta escribirlos antes.
+       CARRION_GCSEG: GCSegmentSize en MiB (potencia de 2, minimo 4; con la capa, 16 si no se dice otra cosa); los objetos grandes usan la mitad. */
+    { char b[16] = "16"; if (GetEnvironmentVariableA("CARRION_GCSEG", b, sizeof b) || con_capa()) { M64(g_img + 0x1BBA838) = (uint64_t)atoi(b) << 20; bench_log("[arnes] segmentos del GC de %s MiB\n", b); } }
     /* TLS implicito */
     if (dd[9].Size) {
         IMAGE_TLS_DIRECTORY64 *td = (void *)(IMG + dd[9].VirtualAddress);

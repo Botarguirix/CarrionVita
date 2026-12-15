@@ -20,8 +20,10 @@ $fuentes | ForEach-Object -Parallel {
 $P = "D:\Proyectos\CarrionVita"
 & gcc @flags -O2 -c "$P\banco\x64rt.c" -o "$Out\x64rt.obj"
 & gcc @flags -O2 -c "$P\pc\arnes.c" -o "$Out\arnes.obj"
+& gcc @flags -O2 -c "$P\runtime\win32mini.c" -o "$Out\win32mini.obj"
+& gcc @flags -O2 -c "$P\runtime\os_windows.c" -o "$Out\os_windows.obj"
 & gcc -c "$P\pc\tramp.S" -o "$Out\tramp.obj"
 $objs = (Get-ChildItem $Out -Filter *.o).FullName + @("$Out\x64rt.obj", "$Out\arnes.obj", "$Out\tramp.obj")
 $objs | ForEach-Object { '"' + ($_ -replace '\\', '/') + '"' } | Set-Content "$Out\objs.rsp"
-& gcc -municode "@$Out\objs.rsp" -o "$Out\arnes.exe" "-Wl,--stack,268435456" "-Wl,-Map=$Out\arnes.map" 2>&1 | Select-Object -First 20
+& gcc -municode "@$Out\objs.rsp" "$Out\win32mini.obj" "$Out\os_windows.obj" -lole32 -lshell32 -luuid -o "$Out\arnes.exe" "-Wl,--stack,268435456" "-Wl,-Map=$Out\arnes.map" 2>&1 | Select-Object -First 20
 if (Test-Path "$Out\arnes.exe") { "[pc] enlazado: $((Get-Item "$Out\arnes.exe").Length) bytes" }
