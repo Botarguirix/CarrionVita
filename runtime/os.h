@@ -14,7 +14,7 @@ uint64_t os_ram_total(void);         /* lo que se le dice al GC */
 int os_nucleos(void);
 
 /* hilos y sincronizacion */
-typedef struct os_cerrojo { void *p[4]; } os_cerrojo;
+typedef struct os_cerrojo { uint64_t p[4]; } os_cerrojo;
 void os_cerrojo_ini(os_cerrojo *c);
 void os_cerrar(os_cerrojo *c);
 void os_abrir(os_cerrojo *c);

@@ -205,7 +205,19 @@ static inline uint64_t x64_add##n(uint64_t a, uint64_t v) { return __atomic_fetc
 static inline uint64_t x64_or##n(uint64_t a, uint64_t v) { return __atomic_fetch_or((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
 static inline uint64_t x64_and##n(uint64_t a, uint64_t v) { return __atomic_fetch_and((uint##n##_t *)HP(a), (uint##n##_t)v, __ATOMIC_SEQ_CST); } \
 static inline uint64_t x64_cas##n(uint64_t a, uint64_t e, uint64_t v) { uint##n##_t x = (uint##n##_t)e; __atomic_compare_exchange_n((uint##n##_t *)HP(a), &x, (uint##n##_t)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return x; }
-X64_ATOM(8) X64_ATOM(16) X64_ATOM(32) X64_ATOM(64)
+X64_ATOM(8) X64_ATOM(16) X64_ATOM(32)
+#if defined(__x86_64__)
+X64_ATOM(64)
+#else
+/* el juego tiene celdas de 64 bits alineadas solo a 4: ldrexd daria fallo de alineacion; esas van con cerrojo (x64rt.c) */
+uint64_t x64_atom64_suelto(uint64_t a, int op, uint64_t e, uint64_t v);   /* 0 xchg, 1 add, 2 or, 3 and, 4 cas */
+#define X64_SUELTA(a) __builtin_expect((uint32_t)(a) & 7, 0)
+static inline uint64_t x64_xchg64(uint64_t a, uint64_t v) { return X64_SUELTA(a) ? x64_atom64_suelto(a, 0, 0, v) : __atomic_exchange_n((uint64_t *)HP(a), v, __ATOMIC_SEQ_CST); }
+static inline uint64_t x64_add64(uint64_t a, uint64_t v) { return X64_SUELTA(a) ? x64_atom64_suelto(a, 1, 0, v) : __atomic_fetch_add((uint64_t *)HP(a), v, __ATOMIC_SEQ_CST); }
+static inline uint64_t x64_or64(uint64_t a, uint64_t v) { return X64_SUELTA(a) ? x64_atom64_suelto(a, 2, 0, v) : __atomic_fetch_or((uint64_t *)HP(a), v, __ATOMIC_SEQ_CST); }
+static inline uint64_t x64_and64(uint64_t a, uint64_t v) { return X64_SUELTA(a) ? x64_atom64_suelto(a, 3, 0, v) : __atomic_fetch_and((uint64_t *)HP(a), v, __ATOMIC_SEQ_CST); }
+static inline uint64_t x64_cas64(uint64_t a, uint64_t e, uint64_t v) { if (X64_SUELTA(a)) return x64_atom64_suelto(a, 4, e, v); __atomic_compare_exchange_n((uint64_t *)HP(a), &e, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }
+#endif
 /* bucles de espera: obliga a releer la memoria en cada vuelta */
 #if defined(__x86_64__)
 #define X64_PAUSA() __asm__ volatile("pause" ::: "memory")
@@ -214,9 +226,10 @@ X64_ATOM(8) X64_ATOM(16) X64_ATOM(32) X64_ATOM(64)
 #endif
 /* el resto (cmpxchg16b en ARM): cerrojo por direccion */
 extern volatile uint8_t x64_locks[64];
+void x64_cede(void);   /* con un solo nucleo, quien espera tiene que dejar correr a quien tiene el cerrojo */
 static inline uint32_t x64_lock(uint64_t a) {
     uint32_t l = ((uint32_t)a >> 3) & 63;
-    while (__atomic_test_and_set(&x64_locks[l], __ATOMIC_ACQUIRE)) { }
+    while (__atomic_test_and_set(&x64_locks[l], __ATOMIC_ACQUIRE)) x64_cede();
     return l;
 }
 static inline void x64_unlock(uint32_t l) { __atomic_clear(&x64_locks[l], __ATOMIC_RELEASE); }

@@ -9,6 +9,7 @@ uint64_t w32_direccion_falta(const char *nombre); /* para importaciones sin vers
 xfn w32_resuelve(uint64_t a);                     /* direccion ficticia -> funcion; NULL si no es de la capa */
 const char *w32_nombre(uint64_t a);
 void w32_informe(void);
+uint64_t w32_peb(void);
 uint64_t w32_reserva(int *i, uint64_t *n);                           /* memoria y objetos, al registro */
 
 /* lo pone el anfitrion (arnes o Vita) */

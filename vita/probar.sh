@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Instala y prueba en la Vita (dentro de WSL). Uso: probar.sh <vpk|-> <segundos> ["VAR=valor VAR=valor"] ["argumentos del juego"]
+# Antes: vita_reserva.sh tomar <n> "Carrion Vita"; despues: soltar. Espera con la app abierta, la cierra y recoge el registro.
+set -u
+A="${LANZADOR:-$HOME/wsl-agent-61.sh}"; VPK="$1"; SEG="$2"; ENT="${3:-}"; ARGS="${4:--disablemods}"
+T=$(date +%H%M%S); OUT=/mnt/d/Proyectos/CarrionVita/work/medidas; mkdir -p "$OUT"; D=ux0:data/carrion; ID=CRRN00001; TMP=$(mktemp -d)
+q() { "$A" "$@" 2>&1 | tail -c "${N:-160}"; echo; }
+sube() { q fs upload --yes "$1" "$2.$T"; "$A" fs move "$2" "$D/viejo/$(basename "$2").$T" >/dev/null 2>&1; q fs move "$2.$T" "$2"; }   # subir encima no surte efecto
+"$A" fs mkdir "$D" >/dev/null 2>&1; "$A" fs mkdir "$D/viejo" >/dev/null 2>&1
+if [ "$VPK" != "-" ]; then echo "== instalar"; q fs upload --yes "$VPK" "$D/viejo/app_$T.vpk"; q app install --yes "$D/viejo/app_$T.vpk" --timeout 300; fi
+echo "== ajustes"; printf '%s\n' $ENT > "$TMP/entorno.txt"; echo "$ARGS" > "$TMP/argumentos.txt"; sube "$TMP/entorno.txt" "$D/entorno.txt"; sube "$TMP/argumentos.txt" "$D/argumentos.txt"
+echo "== lanzar"; q app launch $ID; sleep "$SEG"
+"$A" system snapshot 2>/dev/null | python3 -c "import json,sys; r=json.load(sys.stdin)['result']; print('primer plano:', r['foreground'])"
+"$A" app close $ID >/dev/null 2>&1; sleep 3
+q fs move "$D/registro.txt" "$D/viejo/registro_$T.txt"; q fs download "$D/viejo/registro_$T.txt" "$OUT/registro_$T.txt"
+echo "== $OUT/registro_$T.txt"; cat "$OUT/registro_$T.txt"

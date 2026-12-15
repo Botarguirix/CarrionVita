@@ -10,7 +10,7 @@ Leyenda: ✅ medido · ⚠️ estimación o sin probar · 🖥️ solo en el PC.
 | 4c | Excepciones y desenrollado de pila sin `ntdll` | ✅ 🖥️ Excepciones capturadas y sin capturar, sin `Rtl*` de Windows |
 | 4d | Recolector de basura (GC) sin suspender hilos | ✅ 🖥️ 10 min con 12 núcleos declarados sin fallos, con el coste medido (en overworld: en jungle el guion muere al minuto) |
 | 4e | Hilos a presión: 385 instrucciones `lock`, eventos, semáforos | ✅ 🖥️ Prueba de estrés limpia |
-| 4f | La capa en la Vita sobre `sceKernel*` | Primer arranque sin gráficos hasta iniciar SDL |
+| 4f | La capa en la Vita sobre `sceKernel*` | ✅ Vita .61, 15-12: llega a `SDL_Init` a los 3 s, 4 de 4 veces |
 
 ## 4a · Inventario 🖥️
 Se obtiene con `tools/inventario_win32.py` (importaciones y quién las llama), el arnés (`work/arnes/inventario.txt`, cada 10 s) y `tools/inventario_tabla.py` (cruce). De las funciones de Windows que el juego conoce, **llama a 114 y no llama a 59**. Los números son llamadas por ejecución de 90–110 s: menú y jungle a 60 fps, overworld a 30 (por eso no se comparan entre niveles).
@@ -128,6 +128,30 @@ En el juego no se había visto ningún bloqueo por esto.
 **⚠️ Para la Vita (4f), que el PC no puede comprobar:**
 - El x86 ordena las escrituras entre núcleos y ARM no. El código del juego cuenta con ese orden, así que lo prudente es empezar con **todos los hilos del juego en un solo núcleo** y repartir después solo lo que se compruebe seguro.
 - El planificador de la Vita va por prioridades estrictas: un hilo girando en espera puede no dejar correr al que tiene el cerrojo. Esos bucles deberán ceder el turno.
+
+## 4f · La capa en la Vita ✅
+`runtime/os_vita.c` (sistema) y `vita/main.c` (anfitrión). `vita/construir.ps1` hace la VPK, `vita/probar.sh` la instala, la lanza y recoge el registro, y `tools/vita_core.py` lee los volcados de caída. La VPK lleva código del juego: uso privado.
+
+**Visto en la Vita (.61, 333 MHz):**
+- El juego entero carga, el runtime de .NET arranca, el GC crea su hilo y el juego llama a `SDL_Init` a los 2,9–3,1 s. Cuatro ejecuciones seguidas iguales.
+- Capa sola (`CARRION_PRUEBA=hilos`, 12 hilos), recuentos exactos: 20.000 vueltas en 14,8 s con un núcleo; 5000 vueltas con retardos en 10,9 s; 5000 vueltas con tres núcleos en 21,4 s. Por vuelta, con tres núcleos va unas 6 veces más lento.
+
+**Fallos que solo se veían en la consola:**
+- **Atómicas de 64 bits sobre celdas alineadas a 4:** `ldrexd` da fallo de alineación. Esas celdas van con cerrojo.
+- **PEB:** el runtime busca su módulo en la lista de Windows. La capa ya da una mínima, probada también en el PC.
+
+**Memoria [RAM-bound]:**
+| | MiB |
+|---|---|
+| Código ARM | **71** (tope previsto: 60) |
+| Imagen de `Carrion.exe` | 29 |
+| Bloque para el GC | 206 |
+| Reserva para pilas, gráficos y sonido | 40 |
+
+- La estimación anterior de 59,7 MiB era mala. 10,4 MiB son los cuerpos de las funciones con `catch`; el resto del aumento está sin explicar.
+- El overworld pide unos 225 MiB reservados en el PC: **hoy no cabe**.
+
+**No comprobado en la Vita:** una recolección del GC (no llega a hacer ninguna antes de SDL), excepciones, y nada posterior a `SDL_Init`. Una referencia nula cierra el juego: en la Vita no hay todavía quien convierta el fallo en excepción de .NET.
 
 ## Arnés: no tocar el escritorio
 Las primeras medidas del 15-12 no valían: al perder el foco, el juego se minimizaba y dibujaba en negro. Además, la pantalla completa cambiaba el modo del monitor. Ahora el arnés:

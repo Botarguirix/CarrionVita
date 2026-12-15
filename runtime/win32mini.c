@@ -735,6 +735,17 @@ uint64_t w32_reserva(int *i, uint64_t *n) {     /* recorre las reservas vivas; 0
     if (g >= tot) return 0;
     *n = (uint64_t)g_gran[g] * GRAN; *i = (int)(g + g_gran[g]); return BASE + g * GRAN;
 }
+/* bloque de proceso (gs:0x60): solo lo que lee el runtime: su base, la lista de modulos con su nombre y unos parametros vacios */
+uint64_t w32_peb(void) {
+    static _Alignas(16) uint8_t peb[0x800], ldr[0x60], mod[0x120], par[0x400];
+    if (!M64(HND(peb) + 0x10)) {
+        uint64_t l = HND(ldr), m = HND(mod); uint32_t n = (uint32_t)largo16(g_exe) * 2;
+        for (int i = 0; i < 3; i++) { uint64_t a = l + 0x10 + 16 * i, b = m + 16 * i; M64(a) = M64(a + 8) = b; M64(b) = M64(b + 8) = a; }   /* tres listas de un solo modulo */
+        M64(m + 0x30) = g_img; M32(m + 0x40) = g_img_size; M16(m + 0x48) = M16(m + 0x58) = (uint16_t)n; M16(m + 0x4A) = M16(m + 0x5A) = (uint16_t)(n + 2); M64(m + 0x50) = M64(m + 0x60) = HND(g_exe);
+        M64(HND(peb) + 0x18) = l; M64(HND(peb) + 0x20) = HND(par); M64(HND(peb) + 0x10) = g_img;
+    }
+    return HND(peb);
+}
 void w32_informe(void) {
     bench_log("[capa] memoria: reservado %llu MiB (max %llu), entregado %llu MiB (max %llu), monticulo %llu KiB; %d objetos; vigilancia de escrituras rechazada %u veces\n",
               (unsigned long long)g_res >> 20, (unsigned long long)g_res_max >> 20, (unsigned long long)g_ent >> 20, (unsigned long long)g_ent_max >> 20, (unsigned long long)(g_mon >> 10), g_nobj, g_vigila);

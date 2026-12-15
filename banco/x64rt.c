@@ -105,6 +105,22 @@ uint64_t x64_divs(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *rem) {
 }
 
 /* Carga las secciones del PE en memoria por debajo de 4 GB y aplica las reubicaciones DIR64. */
+/* img: secciones ya en su sitio. Devuelve cuantas direcciones ajusto. */
+uint32_t x64_reubica(uint8_t *img, uint32_t size_img, uint64_t base, uint32_t rel_rva, uint32_t rel_sz) {
+    g_img = (GADDR)(uintptr_t)img; g_img_size = size_img;
+    uint64_t delta = (uint64_t)g_img - base;
+    uint32_t p = 0, nrel = 0;
+    while (p + 8 <= rel_sz) {
+        uint32_t page = *(uint32_t *)(img + rel_rva + p), sz = *(uint32_t *)(img + rel_rva + p + 4);
+        if (sz < 8) break;
+        for (uint32_t k = 0; k < (sz - 8) / 2; k++) {
+            uint16_t e = *(uint16_t *)(img + rel_rva + p + 8 + 2 * k);
+            if (e >> 12 == 10) { uint64_t v; memcpy(&v, img + page + (e & 0xFFF), 8); v += delta; memcpy(img + page + (e & 0xFFF), &v, 8); nrel++; }
+        }
+        p += sz;
+    }
+    return nrel;
+}
 int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t)) {
     uint32_t pe = *(uint32_t *)(d + 0x3C);
     uint16_t nsec = *(uint16_t *)(d + pe + 6), optsz = *(uint16_t *)(d + pe + 20);
@@ -120,18 +136,7 @@ int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t)) {
         uint32_t va = *(uint32_t *)(sh + 12), rs = *(uint32_t *)(sh + 16), ro = *(uint32_t *)(sh + 20);
         if (rs && ro + rs <= n) memcpy(img + va, d + ro, rs);
     }
-    g_img = (GADDR)(uintptr_t)img; g_img_size = size_img;
-    uint64_t delta = (uint64_t)g_img - base;
-    uint32_t p = 0, nrel = 0;
-    while (p + 8 <= rel_sz) {
-        uint32_t page = *(uint32_t *)(img + rel_rva + p), sz = *(uint32_t *)(img + rel_rva + p + 4);
-        if (sz < 8) break;
-        for (uint32_t k = 0; k < (sz - 8) / 2; k++) {
-            uint16_t e = *(uint16_t *)(img + rel_rva + p + 8 + 2 * k);
-            if (e >> 12 == 10) { uint64_t v; memcpy(&v, img + page + (e & 0xFFF), 8); v += delta; memcpy(img + page + (e & 0xFFF), &v, 8); nrel++; }
-        }
-        p += sz;
-    }
+    uint32_t nrel = x64_reubica(img, size_img, base, rel_rva, rel_sz);
     bench_log("imagen cargada en 0x%llX (%u bytes, %u reubicaciones)\n", (unsigned long long)g_img, size_img, nrel);
     return 0;
 }
@@ -149,3 +154,12 @@ void x64_cpuid(uint64_t *a, uint64_t *b, uint64_t *c, uint64_t *d) {
 }
 
 volatile uint8_t x64_locks[64];
+__attribute__((weak)) void x64_cede(void) { }
+#if !defined(__x86_64__)
+/* la mitad baja se escribe la ultima: los punteros (mitad alta a cero) nunca se leen a medias */
+uint64_t x64_atom64_suelto(uint64_t a, int op, uint64_t e, uint64_t v) {
+    uint32_t l = x64_lock(a); uint64_t x = M64(a), n = op == 0 ? v : op == 1 ? x + v : op == 2 ? x | v : op == 3 ? x & v : x == e ? v : x;
+    if (n != x) { M32(a + 4) = (uint32_t)(n >> 32); __sync_synchronize(); M32(a) = (uint32_t)n; }
+    x64_unlock(l); return x;
+}
+#endif
