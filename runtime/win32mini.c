@@ -616,6 +616,13 @@ W(GetConsoleOutputCP) { return 65001; }
 W(BCryptGenRandom) { os_azar(P(rdx), U32(r8)); return 0; }
 W(CoCreateGuid) { uint8_t *g = P(rcx); os_azar(g, 16); g[7] = (g[7] & 15) | 0x40; g[8] = (g[8] & 63) | 0x80; return 0; }
 W(CoInitializeEx) { uint32_t q = U32(rdx) & 2 ? 2 : 1, v = T_COM; if (v && v != q) return 0x80010106u; T_COM = q; return v ? 1 : 0; }
+/* CoCreateInstance(clsid, externo, contexto, iid, &obj): no hay COM en la Vita; "clase no registrada" para que el juego siga su
+   camino sin el objeto (al volver al menu desde un nivel). Se anota la clase pedida. */
+W(CoCreateInstance) {
+    const uint8_t *g = P(rcx); uint64_t obj = M64(rsp + 40); if (obj) M64(obj) = 0;   /* quinto argumento, en la pila */
+    static int n; if (n++ < 8) bench_log("[capa] CoCreateInstance de la clase %08X-%04X-%04X-%02X%02X: sin COM, clase no registrada\n", (unsigned)M32(rcx), (unsigned)(g[4] | g[5] << 8), (unsigned)(g[6] | g[7] << 8), g[8], g[9]);
+    return 0x80040154u;
+}
 W(CoGetApartmentType) { uint32_t v = T_COM; M32(rcx) = v == 2 ? 3 : 1; M32(rdx) = 0; return v ? 0 : 0x800401F0u; }
 W(ExitProcess) { bench_log("[capa] ExitProcess(%u)\n", U32(rcx)); os_fin((int)U32(rcx)); }
 W(TerminateProcess) { bench_log("[capa] TerminateProcess(%u)\n", U32(rdx)); os_fin((int)U32(rdx)); }
@@ -710,7 +717,7 @@ static const struct { const char *nom; xfn fn; } TAB[] = {
     F(GetEnvironmentVariableW), SI(SetEnvironmentVariableW), F(GetEnvironmentStringsW), SI(FreeEnvironmentStringsW), F(GetSystemInfo), F(GetProcessAffinityMask), F(GetNumaHighestNodeNumber), F(GetLogicalProcessorInformation), NO(GetLargePageMinimum),
     F(IsProcessorFeaturePresent), NO(IsDebuggerPresent), F(IsProcessInJob), F(OpenProcess), F(GetExitCodeProcess), SI(SetProcessWorkingSetSize), F(OpenProcessToken), F(LookupPrivilegeValueW), SI(AdjustTokenPrivileges), F(GetVersionExW), F(VerSetConditionMask), SI(VerifyVersionInfoW),
     F(NtQuerySystemInformation), F(EventRegister), NO(EventEnabled), NO(EventWrite), NO(EventSetInformation), NO(EventUnregister), F(GetConsoleScreenBufferInfo), NO(SetConsoleTextAttribute), NO(GetConsoleMode), F(GetConsoleOutputCP), SI(SetProcessDPIAware),
-    F(BCryptGenRandom), F(CoCreateGuid), F(CoInitializeEx), NO(CoUninitialize), F(CoGetApartmentType), F(ExitProcess), F(TerminateProcess), F(RaiseFailFastException), F(RtlPcToFileHeader),
+    F(BCryptGenRandom), F(CoCreateGuid), F(CoInitializeEx), F(CoCreateInstance), NO(CoUninitialize), F(CoGetApartmentType), F(ExitProcess), F(TerminateProcess), F(RaiseFailFastException), F(RtlPcToFileHeader),
     F(RtlLookupFunctionEntry), F(RtlVirtualUnwind), F(RtlCaptureContext), F(RaiseException), F(RtlUnwindEx),
     SI(AddVectoredExceptionHandler), NO(SetUnhandledExceptionFilter), NO(UnhandledExceptionFilter), NO(DebugBreak),
 };

@@ -53,13 +53,17 @@ N(s_objeto) { return 0x5D300000; }
 N(s_guid) { static const uint8_t g[16] = {0x78, 0x69, 0x6E, 0x70, 0x75, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; memcpy(P(rcx), g, 16); return rcx; }
 N(s_evento) {
     uint32_t t = 0, q = 0; sceCtrlPeekBufferPositive(0, &g_pad, 1);
+    { static int reg = -1; static uint32_t antes; if (reg < 0) { char b[8]; reg = os_entorno("CARRION_MANDO", b, sizeof b) > 0; }
+      if (reg && g_pad.buttons != antes) { bench_log("[mando] botones 0x%X\n", (unsigned)g_pad.buttons); antes = g_pad.buttons; } }
     if (!g_mando_avisado) { g_mando_avisado = 1; t = 0x605; }                /* JOYDEVICEADDED, indice 0 */
     if (!t) return 0;
     if (rcx) { memset(P(rcx), 0, 56); M32(rcx) = t; M32(rcx + 4) = (uint32_t)(ahora() / 1000); M32(rcx + 8) = q; }
     return 1;
 }
 /* SDL: A B X Y BACK GUIDE START LS RS LB RB arriba abajo izquierda derecha */
-static const uint32_t BOT[15] = {SCE_CTRL_CROSS, SCE_CTRL_CIRCLE, SCE_CTRL_SQUARE, SCE_CTRL_TRIANGLE, SCE_CTRL_SELECT, 0, SCE_CTRL_START, 0, 0, 0, 0, SCE_CTRL_UP, SCE_CTRL_DOWN, SCE_CTRL_LEFT, SCE_CTRL_RIGHT};
+/* Reparto en la Vita (solo L y R arriba): L = LT (rugido/correr) y R = RT (agarrar/atacar), en s_eje; Cuadrado = RB (ofensiva),
+   Circulo = B (atras en menus) y tambien LB (defensiva: B no hace nada en partida); X del mando no se usa en el juego */
+static const uint32_t BOT[15] = {SCE_CTRL_CROSS, SCE_CTRL_CIRCLE, 0, SCE_CTRL_TRIANGLE, SCE_CTRL_SELECT, 0, SCE_CTRL_START, 0, 0, SCE_CTRL_CIRCLE, SCE_CTRL_SQUARE, SCE_CTRL_UP, SCE_CTRL_DOWN, SCE_CTRL_LEFT, SCE_CTRL_RIGHT};
 N(s_boton) { return (uint32_t)rdx < 15 && (g_pad.buttons & BOT[(uint32_t)rdx]) != 0; }
 static int eje(uint8_t v) { int x = (v - 128) * 258; return x < -32768 ? -32768 : x > 32767 ? 32767 : x; }
 N(s_eje) {

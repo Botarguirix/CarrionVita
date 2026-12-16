@@ -151,3 +151,8 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Descartado: retraso al despertar en la capa (~25 µs); OpenGL pesa ~7 % (caché de estado sin efecto medible).
 - Herramientas: `CARRION_TIEMPOS` (tiempo en nativas), `CARRION_MUESTRA` con C compilado `-Def X64_MUESTRA` (rota por los hilos), esperas en `[capa]`.
 - Siguiente: traductor (huecos de pila a variables) para `f_450530` (17 % del principal) y `f_449AB0` (33 % de física); `CoCreateInstance` al volver al menú.
+
+## Controles en la Vita (16-12-2026, .61)
+- L = LT (rugido/correr), R = RT (agarrar/atacar), Cuadrado = RB (ofensiva), Círculo = B y LB (defensiva), Cruz = A, Triángulo = Y, Start/Select = Start/Back. Sin táctil.
+- Visto: Cruz (guardar), Círculo y Cuadrado llegan; L y R llegan con pulsación física (el agente no envía R). Falta ver LB/RB con habilidades desbloqueadas.
+- `CARRION_MANDO=1` anota cada cambio de botones. `CoCreateInstance` responde «clase no registrada» (vuelta al menú sin comprobar).
