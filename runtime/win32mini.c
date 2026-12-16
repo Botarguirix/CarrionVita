@@ -251,8 +251,10 @@ struct obj {
 #define MAGIA 0x4F424A31u
 #define HND(o) ((uint64_t)(uintptr_t)(o))
 #define SIEMPRE 0xFFFFFFFFu
-struct espera { struct espera *sig; struct obj **o; int n, todos; struct obj *yo; uint64_t dir; int res; };   /* n 0: espera a una direccion */
+struct espera { struct espera *sig; struct obj **o; int n, todos; struct obj *yo; uint64_t dir; int res; uint64_t t_aviso; };   /* n 0: espera a una direccion */
 static os_cerrojo g_l; static struct espera *g_cola; static volatile int g_nobj;
+/* esperas que duermen: [0] hilo principal, [1] los demas; tiempo dormido y retraso desde el aviso hasta despertar (100 ns) */
+static uint32_t g_esp_principal, g_esp_n[2], g_desp_n[2]; static uint64_t g_esp_t[2], g_desp_t[2], g_desp_max[2];
 static struct obj *nuevo(int tipo) { struct obj *o = calloc(1, sizeof *o); o->magia = MAGIA; o->tipo = tipo; o->refs = 1; __atomic_fetch_add(&g_nobj, 1, __ATOMIC_RELAXED); return o; }
 static struct obj *yo(struct x64_hilo *H) {
     struct obj *o = P(T_YO);
@@ -298,7 +300,7 @@ static void encola(struct espera *w) { struct espera **p = &g_cola; while (*p) p
 static void avisa(void) {           /* con g_l cerrado: algun objeto cambio */
     for (struct espera **p = &g_cola; *p;) {
         struct espera *w = *p;
-        if (w->n && intenta(w)) { os_sem *s = w->yo->sem; *p = w->sig; os_sem_sube(s); } else p = &w->sig;
+        if (w->n && intenta(w)) { os_sem *s = w->yo->sem; *p = w->sig; w->t_aviso = os_reloj(); os_sem_sube(s); } else p = &w->sig;
     }
 }
 static void avisa_dir(uint64_t dir, int todos) {
@@ -324,7 +326,8 @@ static uint32_t espera(struct x64_hilo *H, uint32_t n, const uint64_t *hs, int t
     if (!ms) { os_abrir(&g_l); return 0x102; }
     for (uint32_t i = 0; i < n; i++) coge(o[i]);
     encola(&w); os_abrir(&g_l);
-    int r = aguarda(&w, ms);
+    uint64_t t0 = os_reloj(); int r = aguarda(&w, ms); uint64_t t1 = os_reloj();
+    { int k = w.yo->id == g_esp_principal ? 0 : 1; g_esp_n[k]++; g_esp_t[k] += t1 - t0; if (w.t_aviso && t1 > w.t_aviso) { uint64_t d = t1 - w.t_aviso; g_desp_n[k]++; g_desp_t[k] += d; if (d > g_desp_max[k]) g_desp_max[k] = d; } }
     for (uint32_t i = 0; i < n; i++) deja(o[i]);
     return r < 0 ? 0x102 : (uint32_t)r;
 }
@@ -747,10 +750,13 @@ uint64_t w32_peb(void) {
     return HND(peb);
 }
 void w32_informe(void) {
+    for (int k = 0; k < 2; k++) if (g_esp_n[k]) { bench_log("[capa] esperas que duermen (%s): %u, %llu ms dormido; despertar tras el aviso: media %llu us, max %llu us\n", k ? "otros hilos" : "hilo principal", g_esp_n[k], (unsigned long long)(g_esp_t[k] / 10000), (unsigned long long)(g_desp_n[k] ? g_desp_t[k] / g_desp_n[k] / 10 : 0), (unsigned long long)(g_desp_max[k] / 10));
+        g_esp_n[k] = g_desp_n[k] = 0; g_esp_t[k] = g_desp_t[k] = g_desp_max[k] = 0; }
     bench_log("[capa] memoria: reservado %llu MiB (max %llu), entregado %llu MiB (max %llu), monticulo %llu KiB; %d objetos; vigilancia de escrituras rechazada %u veces\n",
               (unsigned long long)g_res >> 20, (unsigned long long)g_res_max >> 20, (unsigned long long)g_ent >> 20, (unsigned long long)g_ent_max >> 20, (unsigned long long)(g_mon >> 10), g_nobj, g_vigila);
 }
 void w32_inicia(const char *exe, const uint16_t *cmdw) {
+    g_esp_principal = os_hilo_id();
     os_cerrojo_ini(&g_l); os_cerrojo_ini(&g_mem_l);
     { char b[16]; if (os_entorno("CARRION_CAOS", b, sizeof b) > 0) { g_caos = (uint32_t)atoi(b); bench_log("[capa] caos: 1 de cada %u pasos\n", g_caos); } }
     g_zona = HND(os_zona_muerta((N_ZONA + 64) * 16));

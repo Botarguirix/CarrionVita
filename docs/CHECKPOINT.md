@@ -144,3 +144,10 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Resultado: jungle en juego ~9,6–10 fps, 73 dibujos/frame, VRAM libre ~25 MiB, sin caer en 240 s. Captura `work/medidas/vita_213404.jpg`.
 - Lección pasada a `_VitaComun/conocimiento/09` (hito) y README.
 - Siguiente: rendimiento (de 10 a 30 fps), sonido.
+
+## Rendimiento de jungle (16-12-2026, .61, relojes a 500 MHz con PSVshell)
+- Afinidad por defecto a los núcleos 0-2 (antes todo en el 0): ~13 → ~17,5 fps.
+- Hojas puras en línea (`tools/hojas.py`, C en `work/full_hojas`): 17,5 → 18,3 fps.
+- Descartado: retraso al despertar en la capa (~25 µs); OpenGL pesa ~7 % (caché de estado sin efecto medible).
+- Herramientas: `CARRION_TIEMPOS` (tiempo en nativas), `CARRION_MUESTRA` con C compilado `-Def X64_MUESTRA` (rota por los hilos), esperas en `[capa]`.
+- Siguiente: traductor (huecos de pila a variables) para `f_450530` (17 % del principal) y `f_449AB0` (33 % de física); `CoCreateInstance` al volver al menú.

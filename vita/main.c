@@ -93,7 +93,7 @@ void *os_dl_busca(void *m, const char *nombre) {
     g_fn[g_nfun] = nativa(nombre); g_fun[g_nfun] = strdup(b); return (void *)(uintptr_t)(FUN0 + g_nfun++ * 16);
 }
 static uint64_t b_nada(X64_P) { g_x[0].u64[0] = g_x[0].u64[1] = 0; return 0; }
-xfn x64_dispatch_native(uint64_t a) {
+static xfn dispatch_nativa(uint64_t a) {
     uint32_t d = (uint32_t)a;
     if (d >= FUN0 && d < FUN0 + (uint32_t)g_nfun * 16 && !(a >> 32)) {
         uint32_t k = (d - FUN0) / 16; if (g_fn[k]) return g_fn[k];
@@ -108,6 +108,54 @@ xfn x64_dispatch_native(uint64_t a) {
     }
 mal:
     bench_log("[error] salto a direccion desconocida 0x%llX\n", (unsigned long long)a); bench_fatal(); return 0;
+}
+
+/* CARRION_TIEMPOS: tiempo del hilo principal dentro de cada nativa (inclusivo), informe del vigia cada 10 s */
+static int g_med = -1; static SceUID g_med_tid; static xfn g_med_f; static uint64_t g_med_t0;
+static struct { xfn f; const char *n; uint32_t veces; uint64_t us; } g_mt[512]; static int g_nmt;
+static uint64_t medir(X64_P) {
+    xfn f = g_med_f; uint64_t t0 = sceKernelGetProcessTimeWide(), r = f(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3), dt = sceKernelGetProcessTimeWide() - t0;
+    int i = 0; while (i < g_nmt && g_mt[i].f != f) i++;
+    if (i == g_nmt && g_nmt < 512) { g_mt[i].f = f; g_mt[i].n = NULL; for (int k = 0; k < g_nfun; k++) if (g_fn[k] == f) g_mt[i].n = g_fun[k]; g_nmt++; }
+    if (i < 512) { g_mt[i].veces++; g_mt[i].us += dt; }
+    return r;
+}
+static void tiempos_informe(void) {
+    if (g_med <= 0) return; uint64_t ahora_ = sceKernelGetProcessTimeWide(), tot = ahora_ - g_med_t0, nat = 0; g_med_t0 = ahora_;
+    for (int i = 0; i < g_nmt; i++) nat += g_mt[i].us;
+    bench_log("[tiempos] hilo principal %llu ms: nativas %llu ms (%u %%), resto (codigo del juego) %llu ms\n", (unsigned long long)(tot / 1000), (unsigned long long)(nat / 1000), (unsigned)(nat * 100 / (tot ? tot : 1)), (unsigned long long)((tot - nat) / 1000));
+    for (int k = 0; k < 14; k++) { int m = -1; for (int i = 0; i < g_nmt; i++) if (g_mt[i].us && (m < 0 || g_mt[i].us > g_mt[m].us)) m = i; if (m < 0) break;
+        bench_log("    %6llu ms %7u veces  %s%s0x%08X\n", (unsigned long long)(g_mt[m].us / 1000), g_mt[m].veces, g_mt[m].n ? g_mt[m].n : "", g_mt[m].n ? " " : "", (unsigned)(uintptr_t)g_mt[m].f); g_mt[m].us = 0; g_mt[m].veces = 0; }
+    for (int i = 0; i < g_nmt; i++) g_mt[i].us = g_mt[i].veces = 0;
+}
+xfn x64_dispatch_native(uint64_t a) {
+    xfn f = dispatch_nativa(a);
+    if (g_med > 0 && sceKernelGetThreadId() == g_med_tid) { g_med_f = f; return medir; }
+    return f;
+}
+
+/* CARRION_MUESTRA (con el C traducido compilado con -DX64_MUESTRA): un hilo en el nucleo 2 mira ~1000 veces/s en que funcion
+   traducida entro por ultima vez el hilo principal; informe cada 30 s de las mas vistas */
+struct x64_hilo *volatile x64_muestra_h; volatile uint32_t x64_rva_actual;
+#define NMU 65536
+static uint32_t g_mu_rva[NMU], g_mu_n[NMU], g_mu_tot;
+static int muestreador(SceSize n_, void *a_) {
+    (void)n_; (void)a_;
+    int obj = 0;   /* hilo vigilado: rota por los hilos del juego cada 20 s (el 0 es el principal) */
+    for (uint64_t k = 1;; k++) {
+        sceKernelDelayThread(1000); uint32_t r = x64_rva_actual; g_mu_tot++;
+        uint32_t h = (r * 2654435761u) >> 16; while (g_mu_rva[h] && g_mu_rva[h] != r) h = (h + 1) & (NMU - 1);
+        g_mu_rva[h] = r; g_mu_n[h]++;
+        if (!(k % 20000)) {
+            bench_log("[muestra] %u muestras del hilo %d (0x%X); funciones mas vistas (rva, %%):\n", g_mu_tot, obj, (unsigned)g_hilos[obj].id); char b[600]; int l = 0;
+            for (int j = 0; j < 40; j++) { int m = -1; for (int i = 0; i < NMU; i++) if (g_mu_n[i] && (m < 0 || g_mu_n[i] > g_mu_n[m])) m = i; if (m < 0) break;
+                l += snprintf(b + l, sizeof b - l, " %X:%.1f", g_mu_rva[m], g_mu_n[m] * 100.0 / g_mu_tot); g_mu_n[m] = 0; if (j % 10 == 9) { bench_log("   %s\n", b); l = 0; } }
+            if (l) bench_log("   %s\n", b);
+            memset(g_mu_rva, 0, sizeof g_mu_rva); memset(g_mu_n, 0, sizeof g_mu_n); g_mu_tot = 0;
+            int nh = g_nhilos < 64 ? g_nhilos : 64; obj = nh ? (obj + 1) % nh : 0; x64_rva_actual = 0; x64_muestra_h = &g_hilos[obj].t->h;
+        }
+    }
+    return 0;
 }
 
 /* ---------------- carga del .exe: cada seccion directa a su sitio ---------------- */
@@ -163,11 +211,12 @@ static void vigia(void *p) {
         os_duerme(10000); int libre = 1 << 30; for (int i = 0; i < g_nhilos && i < 64; i++) { int r = sceKernelGetThreadStackFreeSize((SceUID)g_hilos[i].id); if (r > 0 && r < libre) libre = r; }
         struct mallinfo mi = mallinfo(); extern volatile uint32_t x64_n_catch;
         bench_log("[vigia] %d s, %d hilos del juego, %u excepciones capturadas, pila C menos libre %d KiB, newlib %u KiB, RAM libre %u MiB\n", s, g_nhilos, (unsigned)x64_n_catch, libre >> 10, (unsigned)mi.uordblks >> 10, (unsigned)(os_vita_libre() >> 20)); w32_informe();
+        tiempos_informe();
         if (s <= 60 || s % 60 == 0 || os_entorno("CARRION_PILAS", b_p, sizeof b_p) > 0) for (int i = 0; i < g_nhilos && i < 64; i++) pila_juego(i);
     }
 }
 static void principal(void *p) {
-    (void)p; char b[32];
+    (void)p; char b[32]; g_med_tid = sceKernelGetThreadId(); g_med_t0 = sceKernelGetProcessTimeWide(); g_med = os_entorno("CARRION_TIEMPOS", b, sizeof b) > 0;
     if (os_entorno("CARRION_PRUEBA", b, sizeof b) > 0 && !strcmp(b, "hilos")) {
         static const uint16_t nada[1]; w32_inicia("C:\\juego\\Carrion.exe", nada); int v = os_entorno("CARRION_VUELTAS", b, sizeof b) > 0 ? atoi(b) : 2000;
         hilo_mio(1); bench_log("[prueba] hilos: %d vueltas\n", v); prueba_hilos(v); w32_informe(); bench_log("[fin]\n"); os_fin(0);
@@ -190,6 +239,7 @@ static void principal(void *p) {
     uint32_t td = M32(g_img + g_dd + 72);
     if (M32(g_img + g_dd + 76)) { uint64_t t = g_img + td; tls_tmpl = (uint8_t *)HP(M64(t)); tls_raw = (size_t)(M64(t + 8) - M64(t)); tls_zero = M32(t + 32); M32(M64(t + 16)) = 0; tls_cbs = M64(t + 24); }
     struct hilo *t = hilo_mio(1); run_tls_callbacks(t, 1);
+    if (os_entorno("CARRION_MUESTRA", b, sizeof b) > 0) { x64_muestra_h = &t->h; SceUID m = sceKernelCreateThread("muestreo", muestreador, 64, 16 << 10, 0, 0x40000, NULL); if (m >= 0) sceKernelStartThread(m, 0, NULL); bench_log("[muestra] muestreador en el nucleo 2: 0x%X\n", m); }
     os_hilo_crea_pila(vigia, NULL, 64 << 10);
     bench_log("[vita] memoria libre %u MiB; entrando en rva 0x%X\n", (unsigned)(os_vita_libre() >> 20), ENTRADA);
     GSP rsp = (((GSP)(uintptr_t)t->pila + t->npila - 0x200) & ~15u) - 8; M64(rsp) = 0;

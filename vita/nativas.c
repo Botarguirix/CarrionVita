@@ -16,7 +16,8 @@
 #include "../runtime/win32mini.h"
 #define RAIZ "ux0:data/carrion"
 void bench_log(const char *fmt, ...); uint32_t os_vita_libre(void); char *shader_a_cg(const char *, int); void *os_dl_abre(const char *); void *os_dl_busca(void *, const char *);
-static void glchk(const char *n, uint64_t a, uint64_t b, uint64_t c);
+static void glchk_(const char *n, uint64_t a, uint64_t b, uint64_t c); static int g_glchk;
+#define glchk(n, a, b, c) do { if (g_glchk) glchk_(n, a, b, c); } while (0)
 #define N(nombre) static uint64_t nombre(X64_P)
 #define P(v) ((void *)(uintptr_t)(uint32_t)(v))
 #define PILA(i) M64(rsp + 8 + 8 * (i))      /* argumento i (desde 0): los cuatro primeros van en registros */
@@ -69,10 +70,13 @@ N(s_eje) {
 
 /* ======================= OpenGL ======================= */
 static int g_gl; static uint32_t g_tipo[512]; static char g_ok[512]; static int g_tex, g_avisos; static uint16_t g_texw[8192], g_texh[8192]; static uint8_t g_texrt[8192], g_texdxt[8192]; static unsigned g_ndxt, g_dxtkib, g_dxtparc; static int g_vcur, g_rcur = -1;
+/* cache de estado de GL: no repetir lo que ya esta puesto (mismo resultado, menos trabajo en vitaGL) */
+static uint32_t g_ce_unidad = GL_TEXTURE0, g_ce_tex[32] = {[0 ... 31] = 0xFFFFFFFFu}, g_ce_prog = 0xFFFFFFFFu, g_ce_bf[4], g_ce_on[8] = {2, 2, 2, 2, 2, 2, 2, 2}; static int g_ce_bfok;
+static int ce_cap(uint32_t c) { switch (c) { case GL_BLEND: return 0; case GL_DEPTH_TEST: return 1; case GL_STENCIL_TEST: return 2; case GL_SCISSOR_TEST: return 3; case GL_CULL_FACE: return 4; case GL_POLYGON_OFFSET_FILL: return 5; } return -1; }
 static void fallo_gl(const char *donde) { GLenum e = glGetError(); if (e && g_avisos < 60) { g_avisos++; bench_log("[gl] error 0x%X en %s\n", e, donde); } }
 static void gl_arranca(void) {
     if (g_gl) return;
-    g_gl = 1; uint64_t t = ahora(); char b[16]; int ram = os_entorno("CARRION_GLRAM", b, sizeof b) > 0 ? atoi(b) : 12, vram = os_entorno("CARRION_GLVRAM", b, sizeof b) > 0 ? atoi(b) : 106;
+    g_gl = 1; uint64_t t = ahora(); char b[16]; g_glchk = os_entorno("CARRION_GLCHK", b, sizeof b) > 0; int ram = os_entorno("CARRION_GLRAM", b, sizeof b) > 0 ? atoi(b) : 12, vram = os_entorno("CARRION_GLVRAM", b, sizeof b) > 0 ? atoi(b) : 106;
     bench_log("[memoria] antes de vitaGL: %u MiB libres\n", (unsigned)(os_vita_libre() >> 20));
     vglSetupRenderTargetScenesNum(2, 4); vglSetCircularPoolSize(8u << 20); vglSetParamBufferSize(6u << 20); vglUseTripleBuffering(GL_FALSE);
     vglInitWithCustomSizes(0, ANCHO, ALTO, ram << 20, vram << 20, 0, 0, SCE_GXM_MULTISAMPLE_NONE); vglWaitVblankStart(GL_FALSE);
@@ -118,7 +122,7 @@ N(g_ShaderSource) {
 N(g_CompileShader) { uint32_t i = rcx & 511; if (g_fuente[i]) { shader_compila((GLuint)rcx, g_fuente[i]); free(g_fuente[i]); g_fuente[i] = NULL; } return 0; }
 N(g_GetShaderiv) { if ((uint32_t)rdx == GL_COMPILE_STATUS) M32(r8) = g_ok[rcx & 511]; else M32(r8) = 0; return 0; }
 N(g_GetShaderInfoLog) { strcpy(g_shlog, "ver registro.txt"); if (r8) M32(r8) = 16; if (r9 && (int)rdx > 17) strcpy(P(r9), g_shlog); return 0; }
-N(g_LinkProgram) { glLinkProgram((GLuint)rcx); fallo_gl("glLinkProgram"); glchk("glLinkProgram", rcx, rdx, r8); return 0; }
+N(g_LinkProgram) { if ((uint32_t)rcx == g_ce_prog) g_ce_prog = 0xFFFFFFFFu; glLinkProgram((GLuint)rcx); fallo_gl("glLinkProgram"); glchk("glLinkProgram", rcx, rdx, r8); return 0; }
 N(g_GetAttribLocation) { int r = glGetAttribLocation((GLuint)rcx, P(rdx)); static int n; if (n++ < 12) bench_log("[gl] atributo %s: %d\n", (char *)P(rdx), r); return (uint32_t)r; }
 N(g_GetUniformLocation) { int r = glGetUniformLocation((GLuint)rcx, P(rdx)); static int n; if (n++ < 12) bench_log("[gl] uniforme %s: %d\n", (char *)P(rdx), r); return (uint32_t)r; }
 N(g_GetString) {
@@ -162,8 +166,8 @@ N(g_TexSubImage2D) {
     if (e && n++ < 12) { GLint t = 0; glGetIntegerv(GL_TEXTURE_BINDING_2D, &t); bench_log("[gl] glTexSubImage2D 0x%X: textura %d, nivel %d, %d,%d %ux%u formato 0x%X tipo 0x%X\n", e, t, (int)rdx, (int)r8, (int)r9, (unsigned)PILA(4), (unsigned)PILA(5), (unsigned)PILA(6), (unsigned)PILA(7)); }
     return 0;
 }
-N(g_BindTexture) { g_tex = (int)rdx; glBindTexture((GLenum)rcx, (GLuint)rdx); glchk("glBindTexture", rcx, rdx, r8); return 0; }
-static void glchk(const char *n, uint64_t a, uint64_t b, uint64_t c) {   /* que llamada deja errores de GL pendientes (diagnostico) */
+N(g_BindTexture) { g_tex = (int)rdx; uint32_t u = (g_ce_unidad - GL_TEXTURE0) & 31; if ((uint32_t)rcx == GL_TEXTURE_2D) { if (g_ce_tex[u] == (uint32_t)rdx) return 0; g_ce_tex[u] = (uint32_t)rdx; } else g_ce_tex[u] = 0xFFFFFFFFu; glBindTexture((GLenum)rcx, (GLuint)rdx); glchk("glBindTexture", rcx, rdx, r8); return 0; }
+static void glchk_(const char *n, uint64_t a, uint64_t b, uint64_t c) {   /* que llamada deja errores de GL pendientes (diagnostico) */
     GLenum e = glGetError(); if (!e) return; static int k; if (k++ < 40) bench_log("[gl] 0x%X tras %s(0x%X, 0x%X, 0x%X)\n", e, n, (unsigned)a, (unsigned)b, (unsigned)c);
 }
 N(g_TexParameteri) {
@@ -191,6 +195,7 @@ static void vfb_real(void) {
 }
 N(g_DeleteTextures) { uint32_t *o_ = P(rdx); for (int i = 0; i < (int)rcx; i++) if (o_[i] < 8192) g_texrt[o_[i]] = g_texdxt[o_[i]] = 0; for (int i = 0; i < (int)rcx; i++) for (int j = 0; j < g_nrfb; j++) if (g_rfb[j].tex == o_[i]) { if (g_rcur != j) { glBindFramebuffer(GL_FRAMEBUFFER, g_rfb[j].fb); g_rcur = j; } glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0); g_rfb[j].tex = 0; }
     if (g_rcur >= 0 && g_vcur) { g_rcur = -1; vfb_real(); } else if (g_rcur >= 0 && !g_vcur) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_rcur = -1; }
+    for (int i = 0; i < 32; i++) g_ce_tex[i] = 0xFFFFFFFFu;
     glDeleteTextures((GLsizei)rcx, P(rdx)); glchk("glDeleteTextures", rcx, rdx, r8); return 0; }
 N(g_GenFramebuffers) { uint32_t *o = P(rdx); int k = 1; for (int i = 0; i < (int)rcx; i++) { while (k < NVFB && g_vfb[k].usado) k++; if (k == NVFB) { bench_log("[gl] sin framebuffers virtuales\n"); o[i] = 0; continue; } g_vfb[k].usado = 1; g_vfb[k].tex = g_vfb[k].rb = 0; o[i] = k; } return 0; }
 N(g_DeleteFramebuffers) { uint32_t *o = P(rdx); for (int i = 0; i < (int)rcx; i++) if (o[i] && o[i] < NVFB) { g_vfb[o[i]].usado = 0; if (g_vcur == (int)o[i]) g_vcur = 0; } return 0; }
@@ -207,10 +212,10 @@ N(g_RenderbufferStorage) { glRenderbufferStorage((GLenum)rcx, GL_DEPTH24_STENCIL
 N(g_FramebufferRenderbuffer) { if ((uint32_t)rdx == GL_STENCIL_ATTACHMENT && !r9) return 0; if (g_vcur) { g_vfb[g_vcur].rb = (GLuint)r9; vfb_real(); } return 0; }
 N(g_FramebufferTexture2D) { if (g_vcur && (uint32_t)rdx == GL_COLOR_ATTACHMENT0) { g_vfb[g_vcur].tex = (GLuint)r9; if ((GLuint)r9 < 8192) g_texrt[(GLuint)r9] = 1; vfb_real(); } fallo_gl("glFramebufferTexture2D"); return 0; }
 N(g_CheckFramebufferStatus) { if (g_vcur && !g_vfb[g_vcur].tex) return GL_FRAMEBUFFER_COMPLETE; uint32_t e = glCheckFramebufferStatus((GLenum)rcx); if (e != GL_FRAMEBUFFER_COMPLETE) bench_log("[gl] framebuffer incompleto: 0x%X\n", (unsigned)e); return e; }
-N(g_ActiveTexture) { glActiveTexture((GLenum)rcx); glchk("glActiveTexture", rcx, rdx, r8); return 0; }
-N(g_Enable) { uint32_t c = (uint32_t)rcx; if (c == GL_BLEND || c == GL_DEPTH_TEST || c == GL_STENCIL_TEST || c == GL_SCISSOR_TEST || c == GL_CULL_FACE || c == GL_POLYGON_OFFSET_FILL) glEnable(c); glchk("glEnable", rcx, rdx, r8); return 0; }
-N(g_Disable) { uint32_t c = (uint32_t)rcx; if (c == GL_BLEND || c == GL_DEPTH_TEST || c == GL_STENCIL_TEST || c == GL_SCISSOR_TEST || c == GL_CULL_FACE || c == GL_POLYGON_OFFSET_FILL) glDisable(c); glchk("glDisable", rcx, rdx, r8); return 0; }
-N(g_BlendFuncSeparate) { glBlendFuncSeparate((GLenum)rcx, (GLenum)rdx, (GLenum)r8, (GLenum)r9); glchk("glBlendFuncSeparate", rcx, rdx, r8); return 0; }
+N(g_ActiveTexture) { if ((uint32_t)rcx == g_ce_unidad) return 0; g_ce_unidad = (uint32_t)rcx; glActiveTexture((GLenum)rcx); glchk("glActiveTexture", rcx, rdx, r8); return 0; }
+N(g_Enable) { uint32_t c = (uint32_t)rcx; int k = ce_cap(c); if (k >= 0) { if (g_ce_on[k] == 1) return 0; g_ce_on[k] = 1; } if (c == GL_BLEND || c == GL_DEPTH_TEST || c == GL_STENCIL_TEST || c == GL_SCISSOR_TEST || c == GL_CULL_FACE || c == GL_POLYGON_OFFSET_FILL) glEnable(c); glchk("glEnable", rcx, rdx, r8); return 0; }
+N(g_Disable) { uint32_t c = (uint32_t)rcx; int k = ce_cap(c); if (k >= 0) { if (g_ce_on[k] == 0) return 0; g_ce_on[k] = 0; } if (c == GL_BLEND || c == GL_DEPTH_TEST || c == GL_STENCIL_TEST || c == GL_SCISSOR_TEST || c == GL_CULL_FACE || c == GL_POLYGON_OFFSET_FILL) glDisable(c); glchk("glDisable", rcx, rdx, r8); return 0; }
+N(g_BlendFuncSeparate) { uint32_t v[4] = { (uint32_t)rcx, (uint32_t)rdx, (uint32_t)r8, (uint32_t)r9 }; if (g_ce_bfok && !memcmp(v, g_ce_bf, sizeof v)) return 0; memcpy(g_ce_bf, v, sizeof v); g_ce_bfok = 1; glBlendFuncSeparate((GLenum)rcx, (GLenum)rdx, (GLenum)r8, (GLenum)r9); glchk("glBlendFuncSeparate", rcx, rdx, r8); return 0; }
 N(g_BlendEquationSeparate) { glBlendEquationSeparate((GLenum)rcx, (GLenum)rdx); glchk("glBlendEquationSeparate", rcx, rdx, r8); return 0; }
 N(g_BlendColor) { return 0; }
 N(g_ColorMask) { glColorMask(rcx & 1, rdx & 1, r8 & 1, r9 & 1); glchk("glColorMask", rcx, rdx, r8); return 0; }
@@ -240,9 +245,9 @@ N(g_PixelStorei) { if (((uint32_t)rcx == GL_UNPACK_ALIGNMENT || (uint32_t)rcx ==
 N(g_CreateProgram) { return glCreateProgram(); }
 N(g_AttachShader) { glAttachShader((GLuint)rcx, (GLuint)rdx); glchk("glAttachShader", rcx, rdx, r8); return 0; }
 N(g_DeleteShader) { glDeleteShader((GLuint)rcx); glchk("glDeleteShader", rcx, rdx, r8); return 0; }
-N(g_DeleteProgram) { glDeleteProgram((GLuint)rcx); glchk("glDeleteProgram", rcx, rdx, r8); return 0; }
+N(g_DeleteProgram) { g_ce_prog = 0xFFFFFFFFu; glDeleteProgram((GLuint)rcx); glchk("glDeleteProgram", rcx, rdx, r8); return 0; }
 N(g_GetProgramiv) { GLint v = 0; glGetProgramiv((GLuint)rcx, (GLenum)rdx, &v); M32(r8) = (uint32_t)v; glchk("glGetProgramiv", rcx, rdx, r8); return 0; }
-N(g_UseProgram) { glUseProgram((GLuint)rcx); glchk("glUseProgram", rcx, rdx, r8); return 0; }
+N(g_UseProgram) { if ((uint32_t)rcx == g_ce_prog) return 0; g_ce_prog = (uint32_t)rcx; glUseProgram((GLuint)rcx); glchk("glUseProgram", rcx, rdx, r8); return 0; }
 N(g_Uniform1i) { glUniform1i((GLint)rcx, (GLint)rdx); glchk("glUniform1i", rcx, rdx, r8); return 0; }
 N(g_Uniform4fv) { glUniform4fv((GLint)rcx, (GLsizei)rdx, P(r8)); glchk("glUniform4fv", rcx, rdx, r8); return 0; }
 N(g_EnableVertexAttribArray) { glEnableVertexAttribArray((GLuint)rcx); glchk("glEnableVertexAttribArray", rcx, rdx, r8); return 0; }
@@ -250,8 +255,8 @@ N(g_DisableVertexAttribArray) { glDisableVertexAttribArray((GLuint)rcx); glchk("
 N(g_VertexAttribPointer) { glVertexAttribPointer((GLuint)rcx, (GLint)rdx, (GLenum)r8, r9 & 1, (GLsizei)PILA(4), P(PILA(5))); glchk("glVertexAttribPointer", rcx, rdx, r8); return 0; }
 N(g_VertexAttribDivisor) { if (rdx) glVertexAttribDivisor((GLuint)rcx, (GLuint)rdx); glchk("glVertexAttribDivisor", rcx, rdx, r8); return 0; }
 static unsigned g_dibujos, g_vertices;
-N(g_DrawArrays) { g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
-N(g_DrawElements) { g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
+N(g_DrawArrays) { g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); if (g_glchk) fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
+N(g_DrawElements) { g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); if (g_glchk) fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
 N(g_DrawBuffers) { if ((uint32_t)rcx > 1) { static int n; if (!n++) bench_log("[gl] pide %d destinos a la vez: solo se dibuja en el primero\n", (int)rcx); } return 0; }
 N(g_ReadPixels) { glReadPixels((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9, (GLenum)PILA(4), (GLenum)PILA(5), P(PILA(6))); glchk("glReadPixels", rcx, rdx, r8); return 0; }
 N(g_BlitFramebuffer) { glBlitFramebuffer((GLint)rcx, (GLint)rdx, (GLint)r8, (GLint)r9, (GLint)PILA(4), (GLint)PILA(5), (GLint)PILA(6), (GLint)PILA(7), (GLbitfield)PILA(8), (GLenum)PILA(9)); glchk("glBlitFramebuffer", rcx, rdx, r8); return 0; }

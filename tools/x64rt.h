@@ -102,6 +102,10 @@ extern X64_TLS uint32_t g_traza_n;
 #else
 #define X64_ENTRY(r, s, c) do { struct x64_traza *t_ = &g_traza[g_traza_n++ & 63]; t_->rva = (r); t_->rsp = (uint64_t)(s); t_->rcx = (c); } while (0)
 #endif
+#elif defined(X64_MUESTRA)
+/* muestreo en la Vita: la funcion traducida en la que entro por ultima vez el hilo vigilado (vita/main.c, CARRION_MUESTRA) */
+extern struct x64_hilo *volatile x64_muestra_h; extern volatile uint32_t x64_rva_actual;
+#define X64_ENTRY(r, s, c) do { if (H == x64_muestra_h) x64_rva_actual = (r); } while (0)
 #else
 #define X64_ENTRY(r, s, c) ((void)0)
 #endif
