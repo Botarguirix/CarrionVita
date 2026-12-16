@@ -1,5 +1,5 @@
 /* Funciones nativas que pide el juego, hechas para la Vita: SDL2 (ventana, eventos, mando), OpenGL sobre vitaGL,
- * FMOD mudo y steam_api sin Steam. Se buscan por nombre; lo que falta aqui se anota en el registro ([falta]). */
+ * FMOD mudo (si no hay FMOD de verdad: fmod.c) y steam_api sin Steam. Se buscan por nombre; lo que falta aqui se anota en el registro ([falta]). */
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 #include <psp2/io/fcntl.h>
@@ -318,7 +318,8 @@ static const struct { const char *n; xfn f; } T[] = {
     {"FMOD_Studio_EventInstance_Release", n_cero}, {"FMOD_Studio_EventInstance_SetVolume", n_cero}, {"FMOD_Studio_EventInstance_SetPaused", n_cero}, {"FMOD_Studio_EventInstance_SetParameterValue", n_cero}, {"FMOD_Studio_EventInstance_SetParameterValueByIndex", n_cero},
     {"FMOD_Studio_EventInstance_Set3DAttributes", n_cero}, {"FMOD_Studio_ParameterInstance_SetValue", n_cero}, {"FMOD_Studio_System_Update", n_cero}, {"FMOD_Studio_System_SetListenerAttributes", n_cero}, {"FMOD_Studio_System_Initialize", n_cero},
 };
-xfn nativa(const char *nombre) { for (unsigned i = 0; i < sizeof T / sizeof *T; i++) if (!strcmp(T[i].n, nombre)) return T[i].f; return 0; }
+xfn fmod_nativa(const char *n);     /* fmod.c: el FMOD de verdad, si esta cargado */
+xfn nativa(const char *nombre) { xfn f = fmod_nativa(nombre); if (f) return f; for (unsigned i = 0; i < sizeof T / sizeof *T; i++) if (!strcmp(T[i].n, nombre)) return T[i].f; return 0; }
 /* OpenGL: las que no estan hechas se entregan igual (se anotaran si el juego las llama), salvo las variantes por destino, que son opcionales */
 N(gl_procaddress) { const char *n = P(rcx); size_t k = strlen(n); if ((k > 9 && !strncmp(n + k - 9, "Separatei", 9)) || !strcmp(n, "glMakeCurrent")) return 0; return (uintptr_t)os_dl_busca(os_dl_abre("opengl"), n); }
 

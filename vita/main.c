@@ -77,6 +77,7 @@ long long __aeabi_ldiv0(long long r) { div0(); return r; }
 #define FUN0 0xF2000000u
 #define NFUN 2048
 xfn nativa(const char *nombre);      /* nativas.c */
+void fmod_prepara(void); void fmod_informe(void);   /* fmod.c */
 static char *g_mod[16], *g_fun[NFUN]; static xfn g_fn[NFUN]; static uint32_t g_veces[NFUN]; static int g_nmod, g_nfun;
 void *os_dl_abre(const char *nombre) {
     const char *q = strrchr(nombre, '\\'); if (q) nombre = q + 1;
@@ -210,7 +211,7 @@ static void vigia(void *p) {
     for (int s = 10;; s += 10) {
         os_duerme(10000); int libre = 1 << 30; for (int i = 0; i < g_nhilos && i < 64; i++) { int r = sceKernelGetThreadStackFreeSize((SceUID)g_hilos[i].id); if (r > 0 && r < libre) libre = r; }
         struct mallinfo mi = mallinfo(); extern volatile uint32_t x64_n_catch;
-        bench_log("[vigia] %d s, %d hilos del juego, %u excepciones capturadas, pila C menos libre %d KiB, newlib %u KiB, RAM libre %u MiB\n", s, g_nhilos, (unsigned)x64_n_catch, libre >> 10, (unsigned)mi.uordblks >> 10, (unsigned)(os_vita_libre() >> 20)); w32_informe();
+        bench_log("[vigia] %d s, %d hilos del juego, %u excepciones capturadas, pila C menos libre %d KiB, newlib %u KiB, RAM libre %u MiB\n", s, g_nhilos, (unsigned)x64_n_catch, libre >> 10, (unsigned)mi.uordblks >> 10, (unsigned)(os_vita_libre() >> 20)); w32_informe(); fmod_informe();
         tiempos_informe();
         if (s <= 60 || s % 60 == 0 || os_entorno("CARRION_PILAS", b_p, sizeof b_p) > 0) for (int i = 0; i < g_nhilos && i < 64; i++) pila_juego(i);
     }
@@ -225,7 +226,7 @@ static void principal(void *p) {
         desempaqueta("glsl"); int v = os_entorno("CARRION_VUELTAS", b, sizeof b) > 0 ? atoi(b) : 40; prueba_graficos(v); bench_log("[fin]\n"); os_fin(0);
     }
     if (!x64_table_n) { bench_log("[vita] este ejecutable no lleva el juego\n[fin]\n"); os_fin(0); }
-    desempaqueta("datos"); desempaqueta("audio");
+    desempaqueta("datos"); desempaqueta("audio"); fmod_prepara();        /* antes de la memoria del juego, que se lleva lo que quede */
     if (carga_exe(RAIZ "/juego/Carrion.exe")) { bench_log("[fin]\n"); os_fin(2); }
     linea_comandos(); w32_inicia("C:\\juego\\Carrion.exe", g_cmdw); os_cambia_dir("C:\\juego");
     int ni = 0, nf = 0;
@@ -234,7 +235,7 @@ static void principal(void *p) {
         for (; M64(th); th += 8, iat += 8) { if (M64(th) >> 63) { nf++; continue; } const char *nm = (const char *)HP(g_img + M32(th) + 2); uint64_t a = w32_direccion(nm); ni++; if (!a) { nf++; a = w32_direccion_falta(nm); } M64(iat) = a; }
     }
     bench_log("[vita] %d importaciones, %d sin hacer; %u funciones traducidas\n", ni, nf, x64_table_n);
-    M64(g_img + 0x1BBA838) = (uint64_t)(os_entorno("CARRION_GCSEG", b, sizeof b) > 0 ? atoi(b) : 16) << 20;      /* GCSegmentSize */
+    M64(g_img + 0x1BBA838) = (uint64_t)(os_entorno("CARRION_GCSEG", b, sizeof b) > 0 ? atoi(b) : 8) << 20;      /* GCSegmentSize: 8 MiB deja sitio a FMOD */
     if (os_entorno("CARRION_GEN0", b, sizeof b) > 0) M64(g_img + 0x1BBA868) = (uint64_t)atoi(b) << 10;
     uint32_t td = M32(g_img + g_dd + 72);
     if (M32(g_img + g_dd + 76)) { uint64_t t = g_img + td; tls_tmpl = (uint8_t *)HP(M64(t)); tls_raw = (size_t)(M64(t + 8) - M64(t)); tls_zero = M32(t + 32); M32(M64(t + 16)) = 0; tls_cbs = M64(t + 24); }
