@@ -125,3 +125,22 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Galaxy sin cliente: el juego escribe `Online: False`, `NOT_SIGNED_IN`, `Failed to initialize in 5 seconds` y **sigue**. Funciones de Galaxy aún como `[falta]` (devuelven 0).
 - **Primera escena del juego en la Vita** (laboratorio del principio, con el tanque): `work/medidas/vita_155107.jpg`. **12–13 fps** a 333 MHz, 49 dibujos, 3 min sin caerse.
 - Pendiente: muchas `glTexImage2D` con datos devuelven 0x500 aunque la imagen sale; sonido mudo (FMOD Studio sin hacer); VRAM libre 14 MiB; RG16F sustituido por RGBA8.
+
+## 15-12, 16:55: rendimiento, primeras medidas (.61, 333 MHz)
+
+- Arranque normal (sin `-level`): una vez se vio la escena del laboratorio a 12–13 fps (49 dibujos, ~38 ms en el intercambio); otra vez, **el menú principal bien dibujado, a 28 fps** (con `CARRION_SIN16F=1`, 7 dibujos). Aún sin comparar la misma escena con y sin la opción.
+- `CARRION_SIN16F=1` (nuevo, `vita/nativas.c`): los destinos de medio float (RGBA16F, RG16F) se crean como RGBA8. Solo para medir.
+- **`-level jungle` no llega a jugarse en 150 s**: pantalla negra, 48 framebuffers creados y cientos de `glTexSubImage2D` con 0x500. Igual con y sin `CARRION_SIN16F`. Arreglar las subidas de texturas antes de seguir midiendo.
+
+## 15-12, 18:00: jungle en la Vita
+
+- Los 0x500 de las texturas eran de `glPixelStorei(GL_UNPACK_ALIGNMENT, 4)` (vitaGL no lo admite; 4 es el valor por defecto): filtrado. Las subidas de texturas están bien. R16F (0x822D) y RG16F se sustituyen por RGBA8.
+- `vita/nativas.c`: `glchk` anota qué llamada de GL deja errores (61 funciones). `CARRION_PILAS=1`: pilas de los hilos cada 10 s.
+- `-level jungle`: carga el nivel (~6 s el nivel, ~60 s en total), 13 dibujos; luego el hilo principal queda **parado en el mismo sitio** (misma pila en 3 muestras: 3E5AD 8D93DF 50870 ... 73B63 43D00 45670; el hilo 0x4001016F con el mismo tope) y a los ~85 s **cae dentro de vitaGL**: `vglSetUniformData+0x1C74` desde `update_scissor_test`, r1=0x70100250, sp=0x87800130 (justo encima de la imagen, 0x87800000: mirar si es la pila). Memoria del juego al tope: 160 MiB reservados de 171.
+
+## Jungle jugable en la Vita (15-12-2026, .61)
+- Causa de la caída: vitaGL cae al dibujar en el framebuffer distinto n.º 48 (prueba aislada `work/vita_min/min6.c`). Arreglo: framebuffers virtuales en `vita/nativas.c` (uno real por tamaño + profundidad; jungle usa 9).
+- Después faltaba VRAM (~103 MiB de texturas en PC). Arreglo: DXT5 al vuelo con el compresor de vitaGL en `g_TexImage2D`/`g_TexSubImage2D` (desactivable con `CARRION_SINDXT`) y pool de VRAM 96 → 106 MiB.
+- Resultado: jungle en juego ~9,6–10 fps, 73 dibujos/frame, VRAM libre ~25 MiB, sin caer en 240 s. Captura `work/medidas/vita_213404.jpg`.
+- Lección pasada a `_VitaComun/conocimiento/09` (hito) y README.
+- Siguiente: rendimiento (de 10 a 30 fps), sonido.

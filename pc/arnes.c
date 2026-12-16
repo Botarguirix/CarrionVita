@@ -322,6 +322,12 @@ static void gl_traza(uint64_t t, struct nblk *b) {
         WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\shaders", g_capdir); CreateDirectoryW(fn, NULL); swprintf(fn, MAX_PATH, L"%ls\\shaders\\%03d.glsl", g_capdir, (int)b->gpr[0]); FILE *f = _wfopen(fn, L"wb"); nsh++;
         char **s = (char **)b->gpr[2]; int32_t *l = (int32_t *)b->gpr[3]; for (int i = 0; f && i < (int)b->gpr[1]; i++) fwrite(s[i], 1, l && l[i] >= 0 ? (size_t)l[i] : strlen(s[i]), f); if (f) fclose(f);
     }
+    if (n && (strstr(n, "Framebuffers") || strstr(n, "Renderbuffers") || strstr(n, "Textures")) && (!strncmp(n, "glGen", 5) || !strncmp(n, "glDelete", 8)))
+        fprintf(g_glf, "VIDA %ld %s %d %u\n", g_frames, n, (int)b->gpr[0], b->gpr[1] ? *(uint32_t *)b->gpr[1] : 0);
+    static long ndib; if (n && !strncmp(n, "glDraw", 6)) ndib++;
+    if (n && !strcmp(n, "glBindFramebuffer")) { fprintf(g_glf, "BIND %ld %llX %ld\n", g_frames, (unsigned long long)b->gpr[1], ndib); ndib = 0; }
+    if (n && (!strcmp(n, "glTexImage2D") || !strcmp(n, "glRenderbufferStorage") || !strcmp(n, "glRenderbufferStorageMultisample") || !strcmp(n, "glBindTexture") || !strcmp(n, "glFramebufferTexture2D")))
+        fprintf(g_glf, "TAM %ld %s %llX %llX %llX %llX %llX %llX %llX\n", g_frames, n, (unsigned long long)b->gpr[0], (unsigned long long)b->gpr[1], (unsigned long long)b->gpr[2], (unsigned long long)b->gpr[3], (unsigned long long)b->stk[0], (unsigned long long)b->stk[1], (unsigned long long)b->stk[2]);
     int si = g_frames < 1; for (int i = 0; i < g_nglfr; i++) if (g_glfr[i] == g_frames) si = 1;
     if (!si) return;
     if (!n) { nombre_nativo(t, nm, sizeof nm); n = strchr(nm, '!') ? strchr(nm, '!') + 1 : nm; }

@@ -158,12 +158,12 @@ static void pila_juego(int i) {
     if (n) bench_log("    hilo 0x%X, pila usada %u KiB:%s\n", (unsigned)g_hilos[i].id, (unsigned)((z - a) >> 10), b);
 }
 static void vigia(void *p) {
-    (void)p; sceKernelChangeThreadPriority(sceKernelGetThreadId(), 80);
+    (void)p; sceKernelChangeThreadPriority(sceKernelGetThreadId(), 80); char b_p[8];
     for (int s = 10;; s += 10) {
         os_duerme(10000); int libre = 1 << 30; for (int i = 0; i < g_nhilos && i < 64; i++) { int r = sceKernelGetThreadStackFreeSize((SceUID)g_hilos[i].id); if (r > 0 && r < libre) libre = r; }
         struct mallinfo mi = mallinfo(); extern volatile uint32_t x64_n_catch;
         bench_log("[vigia] %d s, %d hilos del juego, %u excepciones capturadas, pila C menos libre %d KiB, newlib %u KiB, RAM libre %u MiB\n", s, g_nhilos, (unsigned)x64_n_catch, libre >> 10, (unsigned)mi.uordblks >> 10, (unsigned)(os_vita_libre() >> 20)); w32_informe();
-        if (s <= 60 || s % 60 == 0) for (int i = 0; i < g_nhilos && i < 64; i++) pila_juego(i);
+        if (s <= 60 || s % 60 == 0 || os_entorno("CARRION_PILAS", b_p, sizeof b_p) > 0) for (int i = 0; i < g_nhilos && i < 64; i++) pila_juego(i);
     }
 }
 static void principal(void *p) {
