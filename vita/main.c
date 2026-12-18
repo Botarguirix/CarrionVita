@@ -137,7 +137,8 @@ xfn x64_dispatch_native(uint64_t a) {
 
 /* CARRION_MUESTRA (con el C traducido compilado con -DX64_MUESTRA): un hilo en el nucleo 2 mira ~1000 veces/s en que funcion
    traducida entro por ultima vez el hilo principal; informe cada 30 s de las mas vistas */
-struct x64_hilo *volatile x64_muestra_h; volatile uint32_t x64_rva_actual;
+struct x64_hilo *volatile x64_muestra_h; volatile uint32_t x64_rva_actual, x64_mu_pila[256]; volatile int x64_mu_prof;
+static uint32_t g_mu_foco; static uint32_t g_mu_en_foco;   /* CARRION_FOCO=rva hex: reparte las muestras dentro de esa funcion por su hija directa */
 #define NMU 65536
 static uint32_t g_mu_rva[NMU], g_mu_n[NMU], g_mu_tot;
 static int g_mu_fijo = -1, g_mu_espera;   /* CARRION_MUESTRA=h:s -> solo el hilo h, empezando a los s segundos */
@@ -145,13 +146,16 @@ static int muestreador(SceSize n_, void *a_) {
     (void)n_; (void)a_;
     int obj = 0;   /* hilo vigilado: rota por los hilos del juego cada 20 s (el 0 es el principal), salvo hilo fijo */
     if (g_mu_espera > 0) { sceKernelDelayThread((SceUInt)g_mu_espera * 1000000u); g_mu_tot = 0; memset(g_mu_n, 0, sizeof g_mu_n); memset(g_mu_rva, 0, sizeof g_mu_rva); }
-    if (g_mu_fijo >= 0 && g_mu_fijo < g_nhilos) { obj = g_mu_fijo; x64_rva_actual = 0; x64_muestra_h = &g_hilos[obj].t->h; }
+    if (g_mu_fijo >= 0 && g_mu_fijo < g_nhilos) { obj = g_mu_fijo; x64_rva_actual = 0; x64_mu_prof = 0; x64_muestra_h = &g_hilos[obj].t->h; }
     for (uint64_t k = 1;; k++) {
         sceKernelDelayThread(1000); uint32_t r = x64_rva_actual; g_mu_tot++;
+        if (g_mu_foco) { int d = x64_mu_prof; if (d > 256) d = 256; int i = 0; while (i < d && x64_mu_pila[i] != g_mu_foco) i++;
+            if (i < d) { g_mu_en_foco++; r = i + 1 < d ? x64_mu_pila[i + 1] : g_mu_foco; } else r = 1; }
         uint32_t h = (r * 2654435761u) >> 16; while (g_mu_rva[h] && g_mu_rva[h] != r) h = (h + 1) & (NMU - 1);
         g_mu_rva[h] = r; g_mu_n[h]++;
         if (!(k % 20000)) {
-            bench_log("[muestra] %u muestras del hilo %d (0x%X); funciones mas vistas (rva, %%):\n", g_mu_tot, obj, (unsigned)g_hilos[obj].id); char b[600]; int l = 0;
+            bench_log("[muestra] %u muestras del hilo %d (0x%X); funciones mas vistas (rva, %%):\n", g_mu_tot, obj, (unsigned)g_hilos[obj].id);
+            if (g_mu_foco) { bench_log("[muestra] foco %X: %.1f %% de las muestras; dentro, por hija directa (el propio foco = el y sus nativas; 1 = fuera):\n", g_mu_foco, g_mu_en_foco * 100.0 / g_mu_tot); g_mu_en_foco = 0; } char b[600]; int l = 0;
             for (int j = 0; j < 40; j++) { int m = -1; for (int i = 0; i < NMU; i++) if (g_mu_n[i] && (m < 0 || g_mu_n[i] > g_mu_n[m])) m = i; if (m < 0) break;
                 l += snprintf(b + l, sizeof b - l, " %X:%.1f", g_mu_rva[m], g_mu_n[m] * 100.0 / g_mu_tot); g_mu_n[m] = 0; if (j % 10 == 9) { bench_log("   %s\n", b); l = 0; } }
             if (l) bench_log("   %s\n", b);
@@ -243,6 +247,7 @@ static void principal(void *p) {
     uint32_t td = M32(g_img + g_dd + 72);
     if (M32(g_img + g_dd + 76)) { uint64_t t = g_img + td; tls_tmpl = (uint8_t *)HP(M64(t)); tls_raw = (size_t)(M64(t + 8) - M64(t)); tls_zero = M32(t + 32); M32(M64(t + 16)) = 0; tls_cbs = M64(t + 24); }
     struct hilo *t = hilo_mio(1); run_tls_callbacks(t, 1);
+    if (os_entorno("CARRION_FOCO", b, sizeof b) > 0) g_mu_foco = strtoul(b, NULL, 16);
     if (os_entorno("CARRION_MUESTRA", b, sizeof b) > 0) { char *dp = strchr(b, ':'); if (dp) { g_mu_fijo = atoi(b); g_mu_espera = atoi(dp + 1); } x64_muestra_h = &t->h; SceUID m = sceKernelCreateThread("muestreo", muestreador, 64, 16 << 10, 0, 0x40000, NULL); if (m >= 0) sceKernelStartThread(m, 0, NULL); bench_log("[muestra] muestreador en el nucleo 2: 0x%X\n", m); }
     os_hilo_crea_pila(vigia, NULL, 64 << 10);
     bench_log("[vita] memoria libre %u MiB; entrando en rva 0x%X\n", (unsigned)(os_vita_libre() >> 20), ENTRADA);

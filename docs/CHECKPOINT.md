@@ -187,3 +187,19 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Sin commit. `work/full_hojas6` es la versión actual; `work/vita/normal_0955/` la anterior.
 - Ghidra 12.2 disponible (escritorio del usuario; `analyzeHeadless`), anotado en _VitaComun.
 - Siguiente: muestrear otra vez; mirar `468690`/`469060` (derrames de GCC alrededor de llamadas) y `449AB0` (huecos de 64 bits enteros).
+
+## 18-12-2026: muestreo con la version actual y donde se va la fisica (.62, 444 MHz, jungle sin sonido)
+- kubridge: `kubridge.skprx` subido a `ur0:tai/` de la .62 (con ACL aprobada en la consola), pero **no cargado**: falta la linea en `ur0:tai/config.txt` (el agente no puede editarla sin el guardian `agent/tests/`, que no esta en este PC). Libs de FMOD en `ux0:data/carrion/fmod/`. Sonido aparcado por el usuario.
+- `vita/fmod.c`: si kubridge no esta cargado (`_vshKernelSearchModuleByName`), el juego sigue mudo en vez de colgarse. `construir.ps1` enlaza `SceVshBridge_stub`. Sin probar en la Vita (todas las pruebas con `CARRION_SINSONIDO=1`).
+- Muestreo (`work/full_muestra6`, VPK `work/vita/carrion_muestra.vpk`): **el indice del hilo cambia entre ejecuciones**; `CARRION_MUESTRA=99:70` deja el hilo que arranca el juego (el principal).
+  - Principal: espera a la fisica 19,2 % (antes 20,5), `4439F0` 5,9, GL `C3xxxx` ~7, DistanceJoint `450530` 3,7 (antes 6), SinglePointBody `468D20`/`468690`/`468BD0`/`468AF0` 6,1.
+  - Hilo de fisica (aquella vez el 3): espera 58 %, `492AA0` 12,8 (bucle con esperas nativas), `449AB0` 8,4, `469060` 5,5, `447FB0` 3,4.
+  - Hilos 1 y 2: trabajadores, 100 % esperando dentro de `492AA0`.
+- Despacho: la cache `x64_hc` va bien (menos de 1 M caminos lentos en 150 s); no es el problema.
+- `449AB0`: sus 3 huecos de 64 bits guardan referencias (GC): bien como estan. Su coste son 3 bucles anidados sobre listas de cuerpos.
+- `469060`: casi todos los huecos quedan en memoria por "escape": cada direccion que sale (10: 3F0, 3B0, 370, 318, 2C0, 268...) bloquea 128 bytes por encima, y juntas tapan los Vector2. Mejora posible: ventana = tamano real del struct (lo que la funcion copia/inicializa en esa direccion), con cuidado (un campo del struct podria parecer un Vector2 suelto).
+- Ojo: `awk '/^uint64_t fa_X\(/'` coge el prototipo; usar `\) \{` para el cuerpo.
+- Ventana de escape ajustada (`x64c.py`, `ventana(e)`): si en la direccion que sale solo hay copias de 128 bits sin `rep stos`, la ventana es esa tira de bloques; si no, 128. Desactivada por defecto el 18-12 (no da fps; riesgo de promover un campo de struct): `X64C_VENTANA=1` la enciende. En `469060` libera 26 parejas. C en `work/full_hojas7`, ARM 69,5 MB.
+- PC: jungle 100 s, 0 excepciones, 39 GC. **Vita: 19,5-19,9 fps (registro_100829), sin cambio medible** respecto a 19,4-19,7. La .62 lleva instalada esta version.
+- Muestreo con pila (18-12): con `-DX64_MUESTRA` el runtime lleva una pila de las funciones traducidas abiertas (`x64_mu_pila`); `CARRION_FOCO=<rva hex>` en `entorno.txt` reparte las muestras dentro de esa funcion por su hija directa (el propio foco = el y sus nativas; `1` = fuera). Compilacion en `work/full_muestra7` (de `full_hojas7`), VPK `work/vita/carrion_muestra7.vpk`; ahora es lo instalado en la .62.
+- `4439F0` (registro_145255, 16,9 fps por el coste del muestreo): **~20 % inclusivo del hilo principal**. Dentro: `468690` 5,8, el propio y sus nativas 5,3, `450530` 3,4, `468D20` 2,2, `452F60` 0,9, `454660` 0,8, `455930` 0,7; el resto <0,5. Es la actualizacion de la fisica de la criatura en el hilo principal: lo que pesa es SinglePointBody (`468690`/`468D20`) y DistanceJoint (`450530`).

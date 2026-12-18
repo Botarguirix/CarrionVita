@@ -37,6 +37,7 @@ static int g_reg;                                   /* CARRION_FMODREG: anota la
 
 /* ======================= kubridge ======================= */
 typedef struct { SceSize size; SceUInt32 f4, attr, vbase; SceUInt32 resto[18]; } ku_opt;      /* SceKernelAllocMemBlockKernelOpt */
+SceUID _vshKernelSearchModuleByName(const char *n, const void *b);
 SceUID kuKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size, ku_opt *opt);
 void kuKernelFlushCaches(const void *ptr, SceSize len);
 int kuKernelCpuUnrestrictedMemcpy(void *dst, const void *src, SceSize len);
@@ -673,6 +674,8 @@ xfn fmod_nativa(const char *n) { if (!g_listo) return 0; for (unsigned i = 0; i 
 void fmod_prepara(void) {
     char b[16]; if (os_entorno("CARRION_SINSONIDO", b, sizeof b) > 0) { bench_log("[fmod] sin sonido (CARRION_SINSONIDO)\n"); return; }
     g_reg = os_entorno("CARRION_FMODREG", b, sizeof b) > 0; if (os_entorno("CARRION_FMOD_HZ", b, sizeof b) > 0) g_hz = atoi(b); if (os_entorno("CARRION_FMOD_AFINIDAD", b, sizeof b) > 0) g_fmod_af = atoi(b); if (os_entorno("CARRION_FMODFZ", b, sizeof b) > 0 && b[0] == '0') g_fpscr = 0; int L = os_entorno("CARRION_FMODL", b, sizeof b) > 0;
+    { int kb[2]; SceUID k = _vshKernelSearchModuleByName("kubridge", kb);
+      if (k < 0) { bench_log("[fmod] kubridge no esta cargado (0x%08X): el juego ira mudo\n", k); return; } }
     SceIoStat st; if (sceIoGetstat(RAIZ "/fmod/libfmod.so", &st) < 0) { bench_log("[fmod] no esta " RAIZ "/fmod/libfmod.so: el juego ira mudo\n"); return; }
     sceKernelCreateLwMutex(&g_cg, "fmod_ini", 2, 0, NULL);
     g_fmod.nombre = L ? "libfmodL.so" : "libfmod.so"; g_studio.nombre = L ? "libfmodstudioL.so" : "libfmodstudio.so";

@@ -1438,6 +1438,16 @@ def huecos(fn):
         if F - base < 0x80 and not any(e[2] for f in fs for e in acc[f]): salida = max(salida, fin_ - base)
     ok = {}
     hk = os.environ.get("X64C_HK") == "%X" % fn.b
+    def ventana(e):
+        # bytes que puede tocar quien recibe la direccion e. Si en e solo hay copias de bloque de 128 bits (sin rep stos),
+        # el struct es esa tira de bloques seguidos: el JIT copia los structs enteros, y lo de encima es otra variable.
+        # Si no, 128 por prudencia. Desactivada por defecto (no dio fps en la
+        # Vita); X64C_VENTANA=1 la activa.
+        if os.environ.get("X64C_VENTANA") != "1": return 128
+        n = 0
+        while e + n in acc and all(a[0] == 128 and a[1] != "stos" for a in acc[e + n]): n += 16
+        if n == 0 or any(e < f < e + n and (f - e) % 16 for f in acc): return 128
+        return n
     def por(F, fs, l, motivo):
         if hk: sys.stderr.write("[hk] %X hueco %X..+%d %s: %s\n" % (fn.b, -F, max(f for f in fs) - F + 4, motivo, sorted({(e[0], e[1]) for e in l})))
     if hk: sys.stderr.write("[hk] %X base %X salida %X escapes %s\n" % (fn.b, -base, salida, sorted({"%X" % -e for e in esc})))
@@ -1445,7 +1455,7 @@ def huecos(fn):
         l = [e for f in fs for e in acc[f]]
         if F >= 0 or fin_ > 0 or F - base < salida: por(F, fs, l, "argumentos"); continue
         if not any(e[2] for e in l) or not any(e[3] for e in l): por(F, fs, l, "solo lee o solo escribe"); continue
-        if any(e <= f < e + 128 for e in esc for f in fs): por(F, fs, l, "escape"); continue
+        if any(e <= f < e + ventana(e) for e in esc for f in fs): por(F, fs, l, "escape"); continue
         bits = {e[0] for e in l}
         if len(fs) == 1 and len(bits) == 1:
             b = bits.pop()

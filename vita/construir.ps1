@@ -10,7 +10,7 @@ foreach ($c in "vita\main.c", "vita\nativas.c", "vita\fmod.c", "vita\kubridge.S"
 if ($Capa) { $n = "capa"; "#include `"x64rt.h`"`nconst struct x64_ent x64_table[1]; const unsigned x64_table_n = 0;" | Set-Content "$O\vacia.c"; & arm-vita-eabi-gcc @f -c "$O\vacia.c" -o "$O\vacia.o"; $obj += "$O\vacia.o" }
 else { $n = "carrion"; $obj += Get-ChildItem $Dir -Recurse -Filter *.o | Sort-Object FullName | ForEach-Object FullName }
 $obj | ForEach-Object { '"' + ($_ -replace '\\', '/') + '"' } | Set-Content "$O\$n.rsp"
-& arm-vita-eabi-gcc "-Wl,-q" "-Wl,-Map=$O\$n.map" -o "$O\$n.elf" "@$O\$n.rsp" -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub -lSceKernelDmacMgr_stub -lSceGxm_stub -lSceDisplay_stub -lSceCommonDialog_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceAudio_stub -lSceTouch_stub -lSceAppMgr_stub -lScePower_stub -lSceRtc_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceIofilemgr_stub -lstdc++ -lm 2>&1 | Select-Object -First 20
+& arm-vita-eabi-gcc "-Wl,-q" "-Wl,-Map=$O\$n.map" -o "$O\$n.elf" "@$O\$n.rsp" -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lSceShaccCg_stub -lSceKernelDmacMgr_stub -lSceGxm_stub -lSceDisplay_stub -lSceCommonDialog_stub -lSceSysmodule_stub -lSceCtrl_stub -lSceAudio_stub -lSceTouch_stub -lSceAppMgr_stub -lSceVshBridge_stub -lScePower_stub -lSceRtc_stub -lSceLibKernel_stub -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceIofilemgr_stub -lstdc++ -lm 2>&1 | Select-Object -First 20
 if ($LASTEXITCODE) { "[error] enlace"; exit 1 }
 & arm-vita-eabi-size "$O\$n.elf"
 & vita-elf-create "$O\$n.elf" "$O\$n.velf" | Out-File "$O\$n.velf.log"; if ($LASTEXITCODE) { "[error] velf"; exit 1 }

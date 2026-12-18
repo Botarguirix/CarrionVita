@@ -141,11 +141,12 @@ extern X64_TLS uint32_t g_traza_n;
 #endif
 #elif defined(X64_MUESTRA)
 /* muestreo en la Vita (vita/main.c, CARRION_MUESTRA): la funcion traducida que esta corriendo en el hilo vigilado. Al salir
-   se vuelve a la del llamador, para que el tiempo tras una llamada (y el de las nativas) no se cuente a la ultima llamada. */
-extern struct x64_hilo *volatile x64_muestra_h; extern volatile uint32_t x64_rva_actual;
-static inline uint32_t x64_mu_entra(uint32_t r) { uint32_t p = x64_rva_actual; x64_rva_actual = r; return p; }
-static inline void x64_mu_sale(uint32_t *p) { if (*p != 0xFFFFFFFFu) x64_rva_actual = *p; }
-#define X64_ENTRY(r, s, c) uint32_t mu_ __attribute__((cleanup(x64_mu_sale))) = H == x64_muestra_h ? x64_mu_entra(r) : 0xFFFFFFFFu
+   se vuelve a la del llamador, para que el tiempo tras una llamada (y el de las nativas) no se cuente a la ultima llamada.
+   Tambien una pila de las funciones abiertas (x64_mu_pila), para repartir el coste de una funcion entre sus llamadas. */
+extern struct x64_hilo *volatile x64_muestra_h; extern volatile uint32_t x64_rva_actual, x64_mu_pila[256]; extern volatile int x64_mu_prof;
+static inline uint64_t x64_mu_entra(uint32_t r) { uint32_t p = x64_rva_actual; int d = x64_mu_prof; if (d < 256) x64_mu_pila[d] = r; x64_mu_prof = d + 1; x64_rva_actual = r; return ((uint64_t)(uint32_t)d << 32) | p; }
+static inline void x64_mu_sale(uint64_t *p) { if (!(*p >> 63)) { x64_mu_prof = (int)(*p >> 32); x64_rva_actual = (uint32_t)*p; } }
+#define X64_ENTRY(r, s, c) uint64_t mu_ __attribute__((cleanup(x64_mu_sale))) = H == x64_muestra_h ? x64_mu_entra(r) : ~0ull
 #else
 #define X64_ENTRY(r, s, c) ((void)0)
 #endif
