@@ -30,7 +30,7 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 ## Presupuestos (cada build informa de ellos)
 - Frame: 33,3 ms bloqueado con `sceDisplayGetVcount` (2 vblanks).
 - RAM < 381 MiB (DMR), VRAM < 112 MiB, audio < 1 ms por frame.
-- Relojes 500 MHz CPU / 222 MHz GPU: los sube el usuario con PSVshell (más calor y desgaste). Las medidas del banco se hacen al reloj que tenga la consola y se anotan.
+- Relojes: el juego pide 444/222/222/166 MHz al arrancar (decisión del usuario, 16-12, como el port de Alice); solo sube. Con PSVshell a 500 MHz se queda en 500. Las medidas se anotan con el reloj real (sale en el registro).
 - Núcleos: lógica (núcleo 0), física del juego (su propio hilo), envío de dibujo, audio; el 4.º con CapUnlocker.
 
 ## Registro

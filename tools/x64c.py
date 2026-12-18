@@ -165,6 +165,7 @@ class Fn:
         self.pe, self.b, self.e, self.ins, self.fnset = pe, b, e, ins, fnset
         self.out = []
         self.labels = set()
+        self.fus_rango = {}                   # salto fusionado con su cmp/test -> direcciones que no pueden ser destino
         self.used = set()
         self.ext = set()
         self.unimpl = collections.Counter()
@@ -173,6 +174,7 @@ class Fn:
         self.xmode = {}                       # n -> "f32"/"f64": xmm n como float/double escalar
         self.xk = collections.defaultdict(set)  # n -> usos vistos ("f32","f64","v","any")
         self.xpar = {}                        # union-find de copias entre xmm
+        self.fa_ext = set()                   # destinos fa_X llamados directamente
 
     # ---------- operandos ----------
     def img(self, va):
@@ -276,8 +278,10 @@ class Fn:
     def xrec(self, op, kind):
         if op.startswith("xmm"):
             self.xk[self.xn(op)].add(kind if kind in ("f32", "f64", "any") else "v")
+            if XK_DEBUG: self.xk_log.append((self.xn(op), kind, getattr(self, "_cur", None)))
 
     def xlink(self, a, b):
+        if XK_DEBUG: self.xk_log.append((self.xn(a), "link%d" % self.xn(b), getattr(self, "_cur", None)))
         ra, rb = self.xfind(self.xn(a)), self.xfind(self.xn(b))
         if ra != rb: self.xpar[ra] = rb
 
@@ -304,6 +308,11 @@ class Fn:
 
     # ---------- llamadas ----------
     def emit_call(self, target_expr, direct_rva, ins):
+        c = self._emit_call(target_expr, direct_rva, ins)
+        if direct_rva is not None and direct_rva in TRANSP: c = c.replace("@XIN@", "")   # xmm0 sigue igual tras la llamada
+        return c
+
+    def _emit_call(self, target_expr, direct_rva, ins):
         ret = self.img(ins.a + self.ilen(ins))
         if direct_rva is not None:
             fn = "f_%X" % direct_rva
@@ -326,6 +335,18 @@ class Fn:
         sp = "@CSPILLALL@" if (direct_rva is not None and direct_rva < self.pe.managed_start()) or self.b < self.pe.managed_start() else "@CSPILL@"
         if direct_rva is None:
             return ("{uint64_t t_=%s; M64(rsp-8)=%s; %s%s @XOUT@ rax=DISPATCH(t_)(rsp-8,H,rcx,rdx,r8,r9@XA@); @CFILL@ @XIN@}" % (target_expr, ret, ain, sp))
+        lim = direct_rva in LIMPIAS and self.b >= self.pe.managed_start()
+        if lim: sp = ""; self.tiene_limpia = True
+        if lim and COMPRUEBA_LIMPIAS:   # depuracion: avisa si durante una llamada limpia entro algo del runtime que puede llegar al GC
+            ll = ("@FA%X:rsp-8@" % direct_rva) if direct_rva in FA else ("%s(rsp-8,H,rcx,rdx,r8,r9@XA@)" % fn)
+            if direct_rva in FA: self.fa_ext.add(direct_rva)
+            return ("M64(rsp-8)=%s; %s@CSPILL@ @XOUT@ {uint64_t e_=g_cs[8]; rax=%s; if(g_cs[8]!=e_) x64_limpia_mal(H,0x%Xu,0x%Xu); @CCHECK%X@} @XIN@"
+                    % (ret, ain, ll, ins.a - IMGBASE, direct_rva, ins.a - IMGBASE))
+        if direct_rva in FA:
+            self.fa_ext.add(direct_rva)
+            return ("M64(rsp-8)=%s; %s%s @XOUT@ rax=@FA%X:rsp-8@; %s @XIN@" % (ret, ain, sp, direct_rva, "" if lim else "@CFILL@"))
+        if lim:
+            return ("M64(rsp-8)=%s; %s @XOUT@ rax=%s(rsp-8,H,rcx,rdx,r8,r9@XA@); @XIN@" % (ret, ain, fn))
         return ("M64(rsp-8)=%s; %s%s @XOUT@ rax=%s(rsp-8,H,rcx,rdx,r8,r9@XA@); @CFILL@ @XIN@" % (ret, ain, sp, fn))
 
     def ain_store(self, direct_rva):
@@ -350,7 +371,20 @@ class Fn:
 
     # ---------- traduccion ----------
     def run(self):
+        self.punteros = set(); self.punteros_zp = {}
+        if not NO_PUNTEROS and self.b >= self.pe.managed_start():
+            try: self.punteros = punteros(self)
+            except Exception: self.punteros = set()
         body = self.run1()
+        if self.xmm_used and not NO_PARTIR and self.b >= self.pe.managed_start() and self.b not in CATCH and self.ins_vector():
+            nuevo = partir_xmm(self)
+            if nuevo is not None:
+                ant = (self.ins, self.xk, self.xpar, self.xmm_used, self.unimpl)
+                self.ins = nuevo; self.xk = collections.defaultdict(set); self.xpar = {}; self.xmm_used = set()
+                self.unimpl = collections.Counter(); b2 = self.run1()
+                if sum(self.unimpl.values()) > sum(ant[4].values()):      # no encajo: la traduccion de antes
+                    self.ins, self.xk, self.xpar, self.xmm_used, self.unimpl = ant
+                else: body = b2
         if self.xmm_used:
             groups = collections.defaultdict(set)
             for n in self.xmm_used: groups[self.xfind(n)].add(n)
@@ -369,7 +403,24 @@ class Fn:
                     self.xmode = {}; self.unimpl = u0
                 else:
                     body = b2
+        if XK_DEBUG and self.b == int(XK_DEBUG, 16):
+            groups = collections.defaultdict(set)
+            for n in self.xmm_used: groups[self.xfind(n)].add(n)
+            for g, ns in groups.items():
+                ks = set().union(*(self.xk[n] for n in ns))
+                sys.stderr.write("grupo %s: %s\n" % (sorted(ns), sorted(ks)))
+            for n, kd, cur in self.xk_log:
+                if kd not in ("f32", "any"): sys.stderr.write("  x%d %s  <- %s\n" % (n, kd, cur))
         return self.emit(body)
+
+    def ins_vector(self):
+        """Algun xmm usado acabaria como X128 (usos de mas de un tipo)."""
+        groups = collections.defaultdict(set)
+        for n in self.xmm_used: groups[self.xfind(n)].add(n)
+        for g in groups.values():
+            ks = set().union(*(self.xk[n] for n in g)) - {"any"}
+            if "v" in ks or len(ks) != 1: return True
+        return False
 
     def run1(self):
         ins = self.ins
@@ -378,7 +429,11 @@ class Fn:
             self.next_addr[ins[i].a] = ins[i + 1].a if i + 1 < len(ins) else IMGBASE + self.e
         body = []
         self.defd = set()
+        self.xk_log = []; self.xtmp = set()
+        try: self.xcero, self.xcond = xmm_conductos(self)
+        except Exception: self.xcero, self.xcond = set(), {}
         for k, i in enumerate(ins):
+            self._cur = "%X %s %s" % (i.a - IMGBASE, i.op, ",".join(i.args))
             try:
                 c = self.tr(i, k)
             except Unimpl as ex:
@@ -419,14 +474,42 @@ class Fn:
         falls = last is not None and last.op not in ("ret", "jmp", "int3") and not last.op.startswith("ud")
         fall_ain = self.ain_store(self.e) if falls else ""      # antes de declarar: puede usar r10/r11
         regs =[r for r in R64 if r in self.used and r not in ("rsp", "rcx", "rdx", "r8", "r9")]
-        o = ["uint64_t %s(X64_P) {" % name]
+        es_fa = name == "f_%X" % self.b and self.b in FA
+        it_ = intrinseco(self) if es_fa and not os.environ.get("X64C_SIN_INTRINSECOS") else None
+        if it_:
+            g_, x_ = fa_params(self.b)
+            if g_ == [] and x_ == [0, 1]:
+                return "\n".join([fa_proto(self.b)[:-1] + " {",
+                    "  /* intrinseco %s */ uint64_t rcx=0; X64_ENTRY(0x%Xu, rsp, rcx); float x=XF_A(xa0), y=XF_A(xa1), r; (void)rcx;" % (it_[0], getattr(self, "rva", self.b)),
+                    "  " + it_[1], "  g_x[0].f[0]=r; return 0;", "}",
+                    "uint64_t f_%X(X64_P) { (void)rcx;(void)rdx;(void)r8;(void)r9;(void)xa2;(void)xa3; return fa_%X(rsp,H,xa0,xa1); }" % (self.b, self.b)])
+        if es_fa:
+            g_, x_ = fa_params(self.b)
+            o = [fa_proto(self.b)[:-1] + " {"]
+            falta = [r for r in ("rcx", "rdx", "r8", "r9") if r not in g_]
+            if falta: o.append("  uint64_t %s;" % ", ".join(r + "=0" for r in falta))
+            fx = [n for n in range(4) if n not in x_]
+            if fx: o.append("  double %s; %s" % (", ".join("xa%d=0" % n for n in fx), " ".join("(void)xa%d;" % n for n in fx)))
+        else:
+            o = ["uint64_t %s(X64_P) {" % name]
         spill = " ".join("g_cs[%d]=%s;" % (i, r) for i, r in enumerate(CALLEE) if r in self.used)
         live_in, live_out = liveness(self)
+        suc = sucios_cs(self, body) if getattr(self, "tiene_limpia", False) else None
         nb = []
         for k_, (a_, c) in enumerate(body):
             if "@CSPILLALL@" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 c = c.replace("@CSPILLALL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in CALLEE if r in self.used))
+                c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
+            if "@CCHECK" in c:
+                lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
+                c = re.sub(r"@CCHECK([0-9A-F]+)@", lambda m: " ".join("if(g_cs[%d]!=%s) x64_limpia_mal(H,0x%su,0x%X);" % (CALLEE.index(r), r, m.group(1), 0x100 + CALLEE.index(r)) for r in lv), c)
+            if "@CSPILL@" in c and suc is not None:
+                # con llamadas limpias en la funcion, g_cs no se refresca en ellas: aqui se guardan tambien los conservados
+                # modificados desde el ultimo guardado (el GC puede darlos por vivos aunque nuestro analisis no: this...)
+                lv = [r for r in CALLEE if r in self.used and (live_out[k_] | suc[k_]) >> RIDX[r] & 1]
+                c = c.replace("@CSPILL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
+                lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
             if "@CSPILL@" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
@@ -438,16 +521,49 @@ class Fn:
                 if lv and EPOCA: self.need_ep = True
                 c = c.replace("@CSPILL@", " ".join(["g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv] + (["ep_=g_cs[8];"] if lv else [])))
                 c = c.replace("@CFILL@", ("if(__builtin_expect(g_cs[8]!=ep_,0)){%s}" % " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv)) if lv else "")
+            if "@FC" in c: c = FC_M.sub(lambda m: m.group(2) if not any(d in self.labels for d in self.fus_rango.get(int(m.group(1), 16), [0])) else m.group(3), c)
             c = c.replace("@XOUT@", "").replace("@XIN@", xin).replace("@XA@", xargs)
+            if "@FA" in c: c = FA_M.sub(lambda m: fa_llamada(int(m.group(1), 16), m.group(2), xarg), c)
             c = c.replace("@XRET@", xret if isinstance(xret, str) else xret.get(k_, ""))
+            zr = self.punteros_zp.get(a_)
+            if zr: c = c + " " + " ".join("%s=ZP(%s);" % (r, r) for r in zr)
+            if k_ == 0 and -1 in self.punteros_zp: c = " ".join("%s=ZP(%s);" % (r, r) for r in self.punteros_zp[-1]) + " " + c
             nb.append((a_, c.replace("@SPILL@", spill)))
         body = nb
+        hu = huecos(self); decl_h = ""
+        if hu:
+            dl, ok, via, accesos = hu; original = body
+            while True:
+                vistos = set(); hechos = set()
+                def cambia(m, a_):
+                    r_ = m.group(2)
+                    d = dl[a_] if r_ == "rsp" else via.get(a_, {}).get(r_)
+                    if d is None: return m.group(0)
+                    f = d + (int(m.group(4), 16) * (-1 if m.group(3) == "-" else 1) if m.group(4) else 0)
+                    b, campo = HUECO_CAMPO[m.group(1)]
+                    o = ok.get(f)
+                    if o is None: return m.group(0)
+                    if o == b: vistos.add(f); hechos.add((a_, f)); return "s_%X.%s" % (-f, campo)
+                    if o == "par" and b in (32, 64):          # pareja: s_F.u64 / s_F.d, mitades s_F.w2[i] / s_F.f2[i]
+                        vistos.add(f); hechos.add((a_, f)); return "s_%X.%s" % (-f, campo if b == 64 else campo.replace("u32", "w2[0]").replace("f", "f2[0]"))
+                    if isinstance(o, tuple) and b == 32:
+                        F = o[1]; vistos.add(F); hechos.add((a_, f)); return "s_%X.%s" % (-F, campo.replace("u32", "w2[1]").replace("f", "f2[1]"))
+                    return m.group(0)
+                body = [(a_, HUECO_M.sub(lambda m: cambia(m, a_), c) if a_ in dl else c) for a_, c in original]
+                # cada acceso de un hueco hecho variable tiene que haberse sustituido; si no, ese hueco vuelve a memoria
+                malos = {f for f in ok if any((a_, f) not in hechos for a_ in accesos.get(f, ()))}
+                malos |= {o[1] for f, o in ok.items() if isinstance(o, tuple) and f in malos} | {f for f, o in ok.items() if isinstance(o, tuple) and o[1] in malos}
+                if not malos: break
+                ok = {f: o for f, o in ok.items() if f not in malos}
+            if vistos: decl_h = "  X64S %s;" % ", ".join("s_%X" % -f for f in sorted(vistos))
         entry_live = live_in[0] if live_in else 0
         def init(r):
             if r in CALLEE: return ("%s=g_cs[%d]" % (r, CALLEE.index(r))) if entry_live >> RIDX[r] & 1 else r
             if r in ("rax", "r10", "r11") and entry_live >> RIDX[r] & 1 and self.b < self.pe.managed_start(): return "%s=g_ain[%d]" % (r, ("rax", "r10", "r11").index(r))
             return ("%s=0" % r) if entry_live >> RIDX[r] & 1 else r
         if regs: o.append("  uint64_t %s;" % ", ".join(init(r) for r in regs))
+        if self.xtmp: o.append("  XT16 %s;" % ", ".join("xt%d" % n for n in sorted(self.xtmp)))
+        if decl_h: o.append(decl_h)
         o.append("  int zf=0,sf=0,cf=0,of=0,pf=0; (void)zf;(void)sf;(void)cf;(void)of;(void)pf; X64_ENTRY(0x%Xu, rsp, rcx);%s%s" % (getattr(self, "rva", self.b),
                  " uint64_t ep_;" if getattr(self, "need_ep", False) else "",
                  " g_cs[8]++;" if self.b < self.pe.managed_start() and self.b not in CONV else "") + xret_ent)   # runtime que puede llegar al GC
@@ -468,6 +584,10 @@ class Fn:
         else:
             o.append("  " + "{%s %s return rax;}" % (spill, xret if isinstance(xret, str) else ""))
         o.append("}")
+        if es_fa:
+            g_, x_ = fa_params(self.b)
+            o.append("uint64_t f_%X(X64_P) { (void)rcx;(void)rdx;(void)r8;(void)r9;(void)xa0;(void)xa1;(void)xa2;(void)xa3; return fa_%X(rsp,H%s); }"
+                     % (self.b, self.b, "".join("," + r for r in g_) + "".join(",xa%d" % n for n in x_)))
         return "\n".join(o)
 
     def jt(self, a):
@@ -479,6 +599,9 @@ class Fn:
         if rva in self.fnset:
             self.ext.add(fn)
             self.used.update(["rcx", "rdx", "r8", "r9", "rsp"])
+            if rva in FA:
+                self.fa_ext.add(rva)
+                return "{%s@SPILL@ return @FA%X:rsp@;}" % (self.ain_store(rva), rva)
             return "{%s@SPILL@ return %s(rsp,H,rcx,rdx,r8,r9@XA@);}" % (self.ain_store(rva), fn)
         return "{%s@SPILL@ return TAILJMP(%s@XA@);}" % (self.ain_store(None), self.img(a))
 
@@ -676,6 +799,55 @@ class Fn:
             return ("x64_mxcsr=M32(%s);" % ad) if op == "ldmxcsr" else ("M32(%s)=x64_mxcsr;" % ad)
         return None
 
+    def fusion(self, k, cc):
+        """Condicion cc leida de un cmp/test anterior como comparacion directa en C (cmp+blt en ARM en vez de calcular
+        sf/of). Solo si entre ese cmp/test y la instruccion k no hay mas que saltos condicionales; emit() la descarta
+        (vuelve a las banderas) si alguna de esas direcciones resulta ser destino de un salto. None si no aplica."""
+        if NO_FUSION or k <= 0: return None
+        j = k - 1
+        while j >= 0 and self.ins[j].op.startswith("j") and self.ins[j].op[1:] in CC: j -= 1
+        if j < 0: return None
+        c = self.ins[j]
+        if c.op in ("ucomiss", "comiss", "ucomisd", "comisd") and len(c.args) == 2 and not c.pre and not NO_FUSION_F:
+            # banderas de ucomiss a,b: desordenado zf=pf=cf=1; a<b cf=1; a==b zf=1. Cada condicion como comparacion de C
+            # con el mismo resultado ante NaN (las comparaciones ordenadas de C dan falso con NaN)
+            ty = "float" if c.op.endswith("ss") else "double"
+            k_ = "f32" if ty == "float" else "f64"
+            try: x, y = self.xrd(c.args[0], c, k_), self.xrd(c.args[1], c, k_)
+            except Unimpl: return None
+            t = {"a": "(a_>b_)", "nbe": "(a_>b_)", "ae": "(a_>=b_)", "nb": "(a_>=b_)", "nc": "(a_>=b_)",
+                 "b": "!(a_>=b_)", "c": "!(a_>=b_)", "nae": "!(a_>=b_)", "be": "!(a_>b_)", "na": "!(a_>b_)",
+                 "e": "!(a_<b_||a_>b_)", "z": "!(a_<b_||a_>b_)", "ne": "(a_<b_||a_>b_)", "nz": "(a_<b_||a_>b_)",
+                 "p": "(a_!=a_||b_!=b_)", "pe": "(a_!=a_||b_!=b_)", "np": "(a_==a_&&b_==b_)", "po": "(a_==a_&&b_==b_)"}
+            if cc not in t: return None
+            e = "({%s a_=%s, b_=%s; %s;})" % (ty, x, y, t[cc])
+            self.fus_rango[self.ins[k].a] = [self.ins[t_].a for t_ in range(j + 1, k + 1)]
+            return "@FC%X@%s@@%s@CF@" % (self.ins[k].a, e, CC[cc])
+        if c.op not in ("cmp", "test") or len(c.args) != 2 or c.pre: return None
+        bits = self.size_of(c.args[0], c.args[1])
+        U, S = {8: ("uint8_t", "int8_t"), 16: ("uint16_t", "int16_t"), 32: ("uint32_t", "int32_t"), 64: ("uint64_t", "int64_t")}[bits]
+        try: x, y = self.rd(c.args[0], c, bits), self.rd(c.args[1], c, bits)
+        except Unimpl: return None
+        if c.op == "cmp":
+            t = {"e": "==", "z": "==", "ne": "!=", "nz": "!=", "b": "<", "c": "<", "nae": "<", "ae": ">=", "nb": ">=", "nc": ">=",
+                 "be": "<=", "na": "<=", "a": ">", "nbe": ">"}
+            if cc in t: e = "((%s)(%s)%s(%s)(%s))" % (U, x, t[cc], U, y)
+            else:
+                t = {"l": "<", "nge": "<", "ge": ">=", "nl": ">=", "le": "<=", "ng": "<=", "g": ">", "nle": ">"}
+                if cc not in t: return None
+                e = "((%s)(%s)%s(%s)(%s))" % (S, x, t[cc], S, y)
+        else:
+            r = "(%s)((%s)&(%s))" % (S, x, y)
+            t = {"e": "==0", "z": "==0", "ne": "!=0", "nz": "!=0", "s": "<0", "l": "<0", "nge": "<0", "ns": ">=0", "ge": ">=0", "nl": ">=0",
+                 "le": "<=0", "ng": "<=0", "g": ">0", "nle": ">0", "be": "==0", "na": "==0", "a": "!=0", "nbe": "!=0"}
+            if cc not in t: return None
+            e = "(%s%s)" % (r, t[cc])
+        self.fus_rango[self.ins[k].a] = [self.ins[t_].a for t_ in range(j + 1, k + 1)]
+        return "@FC%X@%s@@%s@CF@" % (self.ins[k].a, e, CC[cc])
+
+    def cond(self, k, cc):
+        return self.fusion(k, cc) or CC[cc]
+
     def tr(self, i, k):
         op, a = i.op, i.args
         if op in ("nop", "int3", "xchg") and (op != "xchg" or a[0] == a[1]) or op.startswith("nop"):
@@ -710,6 +882,9 @@ class Fn:
             return body
         if op in ("mov", "movabs"):
             bits = self.size_of(a[0], a[1])
+            if i.a in self.punteros:
+                _, ad = self.mem(a[1], i, 64)
+                return self.wr(a[0], i, "(uint64_t)MP(%s)" % ad, 64)
             if op == "movabs" or (bits == 64 and re.match(r"^0x[0-9a-f]+$", a[1])):
                 v = int(a[1], 16)
                 if IMGBASE <= v < IMGBASE + 0x2000000:
@@ -800,10 +975,10 @@ class Fn:
         if op == "cdqe":
             return "rax=(uint64_t)(int64_t)(int32_t)rax;"
         if op.startswith("set") and op[3:] in CC:
-            return self.wr(a[0], i, "(%s)?1:0" % CC[op[3:]], 8)
+            return self.wr(a[0], i, "(%s)?1:0" % self.cond(k, op[3:]), 8)
         if op.startswith("cmov") and op[4:] in CC:
             bits = self.size_of(a[0])
-            return "if(%s){%s} %s" % (CC[op[4:]], self.wr(a[0], i, self.rd(a[1], i, bits), bits),
+            return "if(%s){%s} %s" % (self.cond(k, op[4:]), self.wr(a[0], i, self.rd(a[1], i, bits), bits),
                                       "else {%s}" % self.wr(a[0], i, self.rd(a[0], i, bits), bits) if bits == 32 else "")
         if op == "jmp":
             t = a[0]
@@ -818,7 +993,7 @@ class Fn:
             sz, ad = self.mem(t, i)
             return "{uint64_t t_=M64(%s); %s@SPILL@ return TAILJMP(t_@XA@);}" % (ad, self.ain_store(None))
         if op.startswith("j") and op[1:] in CC:
-            return "if(%s){%s}" % (CC[op[1:]], self.jt(int(a[0], 16)))
+            return "if(%s){%s}" % (self.cond(k, op[1:]), self.jt(int(a[0], 16)))
         if op == "call":
             t = a[0]
             if ISADDR(t):
@@ -872,6 +1047,12 @@ class Fn:
                 return "%s.u64[0]=0; %s.u64[1]=0; %s=%s;" % (x, x, self.xrd(a[0], i, k_), self.xrd(a[1], i, k_))
             sz, ad = self.mem(a[0], i)
             return "%s(%s)=%s;" % ("MF32" if k_ == "f32" else "MF64", ad, self.xrd(a[1], i, k_))
+        if op in XMOV128 and i.a in self.xcond:
+            n_ = self.xcond[i.a]; self.xtmp.add(n_)
+            if a[0].startswith("xmm"): sz, ad = self.mem(a[1], i); return "xt%d=XT_LD(%s);" % (n_, ad)
+            sz, ad = self.mem(a[0], i); return "XT_ST(%s,xt%d);" % (ad, n_)
+        if op in XMOV128 and i.a in self.xcero:
+            sz, ad = self.mem(a[0], i); return "XT_ST(%s,XT_CERO);" % ad
         if op in ("movaps", "movups", "movdqu", "movdqa", "movapd", "movupd"):
             if a[0].startswith("xmm") and a[1].startswith("xmm"):
                 self.xrec(a[0], "any"); self.xrec(a[1], "any"); self.xlink(a[0], a[1])
@@ -1121,6 +1302,169 @@ def liveness(fn, ret_mask=None):
     return lin, lout
 
 
+SLOT_RE = re.compile(r"^(?:(BYTE|WORD|DWORD|QWORD|XMMWORD|OWORD|TBYTE) PTR )?\[rsp(?:\+0x([0-9a-f]+))?\]$")
+SD_OPS = {"movsd", "addsd", "subsd", "mulsd", "divsd", "ucomisd", "comisd", "cvtsd2ss", "sqrtsd", "maxsd", "minsd"}
+FLOAT_MEM_OPS = SD_OPS | {"movss", "addss", "subss", "mulss", "divss", "ucomiss", "comiss", "cvtss2sd", "sqrtss", "maxss", "minss"}
+HBASE_RE = re.compile(r"^(?:(BYTE|WORD|DWORD|QWORD|XMMWORD|OWORD|TBYTE) PTR )?\[([a-z0-9]+)(?:([+-])0x([0-9a-f]+))?\]$")
+
+
+def huecos(fn):
+    """Huecos de pila que pueden ser variables locales de C (X64C_HUECOS=0 lo apaga).
+    Devuelve (delta de rsp por direccion, {desplazamiento en el marco: bits}) o None.
+    El GC de .NET recorre la pila y mueve las referencias que hay en ella: solo se sacan huecos que no pueden guardar una
+    referencia (32 bits o menos, o de 64 bits usados solo como double). Fuera: marcos con rbp (las funciones con
+    excepciones lo usan y sus funclets leen el marco del padre), saltos indirectos, rsp que no sea push/pop/sub/add
+    constante, la zona de argumentos de salida y lo que queda cerca de una direccion de la pila que se pasa a otro."""
+    hk = os.environ.get("X64C_HK") == "%X" % fn.b
+    if os.environ.get("X64C_HUECOS") == "0" or fn.b in CATCH or fn.b < fn.pe.managed_start():
+        if hk: sys.stderr.write("[hk] %X: catch, runtime o apagado\n" % fn.b)
+        return None
+    ins = fn.ins; n = len(ins)
+    def nada(m):
+        if hk: sys.stderr.write("[hk] %X: %s\n" % (fn.b, m))
+        return None
+    idx = {x.a: k for k, x in enumerate(ins)}
+    delta = [None] * n; delta[0] = 0 if n else None
+    pila = [0] if n else []
+    while pila:
+        k = pila.pop(); x = ins[k]; d = delta[k]; op = x.op; a = x.args
+        nd = d
+        if op == "push": nd = d - 8
+        elif op == "pop":
+            if a and a[0] == "rsp": return nada("pop rsp")
+            nd = d + 8
+        elif op in ("sub", "add") and a and a[0] == "rsp":
+            if not re.match(r"^0x[0-9a-f]+$", a[1]): return nada("rsp no constante")
+            v = int(a[1], 16); nd = d - v if op == "sub" else d + v
+        elif a and a[0] in ("rsp", "esp", "spl", "sp") and op not in ("cmp", "test"): return nada("rsp destino")
+        elif op == "lea" and a and a[0] in ("rbp", "ebp") and "rsp" in a[1]: return nada("marco con rbp")     # marco con rbp
+        elif any(t in ("rsp", "esp") for t in a[1:]) and op not in ("cmp", "test"): return nada("rsp como valor")
+        su = []
+        t = a[0] if a else ""
+        if op in ("ret", "int3") or op.startswith("ud"): pass
+        elif op == "jmp":
+            if not ISADDR(t): return nada("salto indirecto")
+            if int(t, 16) in idx: su.append(idx[int(t, 16)])
+        elif op.startswith("j") and op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: su.append(idx[int(t, 16)])
+            if k + 1 < n: su.append(k + 1)
+        elif k + 1 < n: su.append(k + 1)
+        for s in su:
+            if delta[s] is None: delta[s] = nd; pila.append(s)
+            elif delta[s] != nd: return nada("rsp distinto al unir")
+    ds = [d for d in delta if d is not None]
+    if not ds: return nada("vacia")
+    base = min(ds)
+    acc = collections.defaultdict(list)       # f -> [(bits, op, lee, escribe)]
+    esc = []
+    via = {}                                  # direccion -> {registro: desplazamiento en el marco} (bases sacadas de lea R,[rsp+X])
+    accesos = collections.defaultdict(set)    # f -> {direcciones que lo tocan}: para comprobar que se sustituyeron todas
+    def apunta(k, x, j, f, bits):
+        escribe = j == 0 and x.op not in ("cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd", "bt")
+        lee = not (j == 0 and x.op in ("mov", "movss", "movsd", "movd", "movq", "movaps", "movups", "movdqa", "movdqu", "movzx", "movsx", "movsxd", "cvtsi2ss", "cvtsi2sd", "cvtss2sd", "cvtsd2ss", "lea") and len(x.args) == 2) or j != 0
+        acc[f].append((bits, x.op, lee, escribe)); accesos[f].add(x.a)
+    # Bases derivadas (X64C_HUECOS_LEA=0 lo apaga): el JIT hace las cuentas de Vector2 por la direccion del hueco
+    # (lea rcx,[rsp+X]; movss xmm0,[rcx]...). Dentro de un bloque, R = rsp+X mientras no se redefina; [R+k] es un acceso
+    # al hueco X+k. Cualquier otro uso de R (llamada, copia a memoria, aritmetica, vivo al salir del bloque) es un escape.
+    con_lea = os.environ.get("X64C_HUECOS_LEA") != "0" and any(x.op == "lea" and len(x.args) == 2 and "rsp" in x.args[1] for x in ins)
+    if con_lea:
+        etiquetas = set()
+        for x in ins:
+            t = x.args[0] if x.args else ""
+            if (x.op == "jmp" or (x.op.startswith("j") and x.op[1:] in CC)) and ISADDR(t) and int(t, 16) in idx: etiquetas.add(idx[int(t, 16)])
+            for tt in fn.sw_targets.get(x.a, []):
+                if tt in idx: etiquetas.add(idx[tt])
+        lout = liveness(fn, ret_mask=(1 << RIDX["rax"]) | (1 << RIDX["rsp"]) | sum(1 << RIDX[r] for r in CALLEE))[1]
+    seg = {}
+    for k, x in enumerate(ins):
+        if delta[k] is None: seg = {}; continue
+        if con_lea and k in etiquetas: seg = {}
+        op, a = x.op, x.args
+        nuevo = None                              # (registro, desplazamiento) que esta instruccion empieza a seguir
+        if seg:
+            u, d = use_def(fn, x)
+            vk = {}
+            if op == "ret": u &= 1 << RIDX["rax"]
+            def_puro = bool(a) and a[0] in ALIAS and ALIAS[a[0]][1] in (32, 64) and (op in PURE_DEF or (op == "xor" and len(a) > 1 and a[0] == a[1]))
+            for r_, fb in list(seg.items()):
+                bit = 1 << RIDX[r_]
+                if not (u & bit): continue
+                expl = True; vio = False
+                for j, t in enumerate(a):
+                    if not (regs_in(t) & bit) or (j == 0 and def_puro): continue
+                    m = HBASE_RE.match(t)
+                    if m and m.group(2) == r_:
+                        dsp = int(m.group(4), 16) * (-1 if m.group(3) == "-" else 1) if m.group(4) else 0
+                        if op == "lea":
+                            if j == 1 and a[0] in ALIAS and ALIAS[a[0]][1] == 64: nuevo = (ALIAS[a[0]][0], fb + dsp); vio = True
+                            else: expl = False
+                        elif m.group(1) and m.group(1) in SIZE:
+                            apunta(k, x, j, fb + dsp, SIZE[m.group(1)]); vk[r_] = fb; vio = True
+                        else: expl = False
+                    elif op == "mov" and j == 1 and t == r_ and a[0] in ALIAS and ALIAS[a[0]][1] == 64:
+                        nuevo = (ALIAS[a[0]][0], fb); vio = True
+                    else: expl = False
+                if not (expl and vio): esc.append(fb)
+            if vk: via[x.a] = vk
+            for r_ in [r_ for r_ in seg if d & (1 << RIDX[r_])]: del seg[r_]
+        if nuevo: seg[nuevo[0]] = nuevo[1]
+        for j, t in enumerate(a):
+            if "rsp" not in t or "[" not in t: continue
+            m = SLOT_RE.match(t)
+            f = delta[k] + (int(m.group(2), 16) if m and m.group(2) else 0)
+            if op == "lea":
+                if not m: return nada("lea raro")
+                if con_lea and j == 1 and a[0] in ALIAS and ALIAS[a[0]][1] == 64: seg[ALIAS[a[0]][0]] = f
+                else: esc.append(f)
+                continue
+            if not m or not m.group(1): return nada("hueco sin tamano")
+            apunta(k, x, j, f, SIZE.get(m.group(1), 80))
+        if seg:
+            if op in ("ret", "int3"): seg = {}
+            elif op == "jmp" or (op.startswith("j") and op[1:] in CC) or k + 1 >= len(ins) or (k + 1) in etiquetas:
+                for r_, fb in list(seg.items()):
+                    if lout[k] >> RIDX[r_] & 1: esc.append(fb)
+                seg = {}
+    # regiones: accesos que se solapan forman una; vale si es un solo tamano en un solo sitio o una pareja de 8 bytes
+    # (32 en F, 32 en F+4, 64 en F: Vector2 y parecidos). 64 bits enteros solo si la region tiene algun acceso float:
+    # el JIT no hace cuentas float sobre un hueco con referencias, asi que el GC no lo mira.
+    regiones = []
+    for f in sorted(acc):
+        fin_ = f + max(e[0] for e in acc[f]) // 8
+        if regiones and f < regiones[-1][1]: regiones[-1][1] = max(regiones[-1][1], fin_); regiones[-1][2].append(f)
+        else: regiones.append([f, fin_, [f]])
+    salida = 0x20     # zona de argumentos de salida: lo que esta abajo del todo y no se lee nunca (por region: mitades de Vector2)
+    for F, fin_, fs in regiones:
+        if F - base < 0x80 and not any(e[2] for f in fs for e in acc[f]): salida = max(salida, fin_ - base)
+    ok = {}
+    hk = os.environ.get("X64C_HK") == "%X" % fn.b
+    def por(F, fs, l, motivo):
+        if hk: sys.stderr.write("[hk] %X hueco %X..+%d %s: %s\n" % (fn.b, -F, max(f for f in fs) - F + 4, motivo, sorted({(e[0], e[1]) for e in l})))
+    if hk: sys.stderr.write("[hk] %X base %X salida %X escapes %s\n" % (fn.b, -base, salida, sorted({"%X" % -e for e in esc})))
+    for F, fin_, fs in regiones:
+        l = [e for f in fs for e in acc[f]]
+        if F >= 0 or fin_ > 0 or F - base < salida: por(F, fs, l, "argumentos"); continue
+        if not any(e[2] for e in l) or not any(e[3] for e in l): por(F, fs, l, "solo lee o solo escribe"); continue
+        if any(e <= f < e + 128 for e in esc for f in fs): por(F, fs, l, "escape"); continue
+        bits = {e[0] for e in l}
+        if len(fs) == 1 and len(bits) == 1:
+            b = bits.pop()
+            if b > 64: por(F, fs, l, "128 bits"); continue
+            if b == 64 and not all(e[1] in SD_OPS for e in l): por(F, fs, l, "64 bits enteros"); continue
+            ok[F] = b; por(F, fs, l, "OK"); continue
+        if fin_ - F != 8 or not bits <= {32, 64} or not set(fs) <= {F, F + 4}: por(F, fs, l, "forma"); continue
+        if any(e[0] == 64 for f in fs if f != F for e in acc[f]): por(F, fs, l, "forma"); continue
+        if not all(e[1] in SD_OPS for e in l if e[0] == 64) and not any(e[1] in FLOAT_MEM_OPS for e in l): por(F, fs, l, "pareja sin float"); continue
+        ok[F] = "par"; por(F, fs, l, "OK pareja")
+        if F + 4 in fs: ok[F + 4] = ("par", F)
+    if not ok: return None
+    return {x.a: delta[k] for k, x in enumerate(ins) if delta[k] is not None}, ok, via, accesos
+
+
+HUECO_M = re.compile(r"M(8|16|32|64|F32|F64|P)\(\(uint64_t\)\(([a-z][a-z0-9]*)(?:([+-])0x([0-9A-F]+)ull)?\)\)")
+HUECO_CAMPO = {"8": (8, "u8"), "16": (16, "u16"), "32": (32, "u32"), "F32": (32, "f"), "64": (64, "u64"), "F64": (64, "d"), "P": (64, "u64")}
+
+
 def load_dis(path, wanted):
     """Lee solo las instrucciones de las funciones pedidas (rangos RVA ordenados)."""
     ranges = sorted(wanted)
@@ -1233,6 +1577,17 @@ def intrinsic(pe, b):
 
 
 EPOCA = bool(os.environ.get("X64C_EPOCA"))
+NO_FUSION = bool(os.environ.get("X64C_SIN_FUSION"))   # sin fundir cmp/test con el salto (para comparar)
+NO_TRANSP = bool(os.environ.get("X64C_SIN_TRANSP"))   # llamadas a funciones que no tocan xmm: x0 no pasa por g_x[0]
+NO_CONDUCTOS = bool(os.environ.get("X64C_SIN_CONDUCTOS"))   # xmm que solo llevan ceros o copias de 16 bytes
+XK_DEBUG = os.environ.get("X64C_XK")                       # depuracion: tipos de los xmm de una funcion (rva)
+NO_FUSION_F = bool(os.environ.get("X64C_SIN_FUSION_F"))  # fusion de ucomiss/comiss con el salto
+NO_PUNTEROS = bool(os.environ.get("X64C_SIN_PUNTEROS"))   # cargas de punteros en 32 bits (Vita)
+ZP_MODO = os.environ.get("X64C_ZP", "")                # c: rax tras llamadas, f: conservados tras llamadas, e: argumentos, d: otras
+NO_ZP = bool(os.environ.get("X64C_SIN_ZP"))                 # y registros que se saben punteros (tras llamadas, lea, add...)
+NO_PARTIR = not os.environ.get("X64C_PARTIR")   # partir los xmm en redes: experimental (16-12: mixto, 469060 +3,6 %, 664B90 -13 %)
+COMPRUEBA_LIMPIAS = bool(os.environ.get("X64C_COMPRUEBA_LIMPIAS"))   # depuracion de LIMPIAS (ver emit_call)
+FC_M = re.compile(r"@FC([0-9A-F]+)@(.*?)@@(.*?)@CF@")
 CATCH = {}  # rva de la funcion -> puntos de reanudacion tras un catch: ver puntos_catch
 REANUDA = 0x3585E  # RhpCallCatchFunclet: "mov rsp,r8; jmp rax" (rax: punto de reanudacion)
 
@@ -1322,6 +1677,625 @@ def load_conv(dis):
             c, b, rd, wr = l.split(); CONV[int(b, 16)] = (c, int(rd, 16), int(wr, 16))
 
 
+# ---------- argumentos que lee cada funcion (--args) ----------
+# En la Vita cada uint64_t ocupa dos registros: con la convencion completa (rcx, rdx, r8, r9 y xmm0-3 como double) casi todo
+# va por la pila de C en cada llamada. Cada funcion del juego se define como fa_X con solo lo que lee; f_X(X64_P) queda para
+# el despacho indirecto. Bits 0-15: registros de proposito general (RIDX); 16-19: xmm0-3.
+ARGS4 = sum(1 << RIDX[r] for r in ("rcx", "rdx", "r8", "r9"))
+XB = 16; XMM4 = 0xF << XB; TODOS_ARGS = ARGS4 | XMM4
+NEED = {}      # rva -> mascara de argumentos que lee
+FA = set()     # funciones del juego que se emiten como fa_X
+LIMPIAS = set()   # funciones del juego sin GC ni excepciones (ver limpias_todas): sus llamadas no pasan por g_cs
+GUARDA_X = set()  # funciones que guardan xmm0-5 en la pila (columna S): ayudantes que los conservan
+TRANSP = set()    # funciones que no cambian ningun xmm (columna T de .args, ver transparentes_todas)
+XREG = re.compile(r"\bxmm(\d+)\b")
+XFULL = {"movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "lddqu", "movd", "movq", "pshufd", "cvtdq2ps", "cvttps2dq"}
+XSELF = {"xorps", "xorpd", "pxor", "subps", "subpd", "psubd", "psubq", "pcmpeqd", "pcmpeqb", "pcmpeqw"}
+def xbit(n): return (1 << (XB + n)) if n < 4 else 0
+def xmm_ud16(i):
+    """(usa, define) de xmm0-15 como conjuntos, con la misma regla que xmm_ud."""
+    a = i.args
+    if not any("xmm" in x for x in a) and "blendv" not in i.op: return set(), set()
+    u = set()
+    for x in a[1:]: u |= {int(m) for m in XREG.findall(x)}
+    if "blendv" in i.op: u.add(0)
+    dst = XREG.fullmatch(a[0]) if a else None
+    if not dst:
+        for m in XREG.findall(a[0] if a else ""): u.add(int(m))
+        return u, set()
+    n = int(dst.group(1))
+    if i.op in XSELF and len(a) == 2 and a[0] == a[1]: return u - {n}, {n}
+    if i.op in XFULL or (i.op in ("movss", "movsd") and len(a) == 2 and "[" in a[1]): return u, {n}
+    return u | {n}, {n}
+
+def partir_xmm(fn):
+    """Parte cada xmm en redes (definiciones que alcanzan a un mismo uso). Las que tocan la frontera de la funcion
+    (entrada, argumentos y vuelta de llamadas, ret, saltos fuera) conservan su numero; las internas pasan a xmm16, 17...
+    para que cada una tenga su tipo (float/double/128 bits) en vez de forzar todo el registro a X128.
+    Devuelve las instrucciones renombradas, o None si no hay nada que partir."""
+    ins = fn.ins; n_ = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    succ = []; ud = []; frontera_uso = []; frontera_def = []
+    todos4 = {0, 1, 2, 3}
+    for k, x in enumerate(ins):
+        u, d = xmm_ud16(x); t = x.args[0] if x.args else ""; s_ = []; fu = set(); fd = set()
+        op = x.op
+        if "blendv" in op: fu.add(0)                      # xmm0 implicito: el traductor lo escribe como x0
+        if op == "ret": fu = {0}
+        elif op == "int3" or op.startswith("ud"): pass
+        elif op == "jmp":
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            elif x.a in fn.sw_targets:
+                for tt in fn.sw_targets[x.a]:
+                    if tt in idx: s_.append(idx[tt])
+            else:
+                tg = int(t, 16) - IMGBASE if ISADDR(t) else None
+                fu = set(fa_params(tg)[1]) if tg in FA else set(todos4)
+        elif op.startswith("j") and op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            if k + 1 < n_: s_.append(k + 1)
+        else:
+            if op == "call":
+                tg = int(t, 16) - IMGBASE if ISADDR(t) else None
+                fu = set(fa_params(tg)[1]) if tg in FA else set(todos4)
+                fd = {0, 1, 2, 3, 4, 5}
+            if k + 1 < n_: s_.append(k + 1)
+            elif op != "call" or True: fu |= todos4          # cae en la funcion siguiente
+        succ.append(s_); ud.append((u, d)); frontera_uso.append(fu); frontera_def.append(fd)
+    regs = set()
+    for u, d in ud: regs |= u | d
+    if not regs: return None
+    # punto fijo de definiciones que alcanzan, por registro: ids de definicion = k (instruccion) o -1 (entrada)
+    pred = [[] for _ in range(n_)]
+    for k, s_ in enumerate(succ):
+        for j in s_: pred[j].append(k)
+    padre = {}
+    def raiz(v):
+        while padre.get(v, v) != v: padre[v] = padre.get(padre[v], padre[v]); v = padre[v]
+        return v
+    def une(a, b):
+        ra, rb = raiz(a), raiz(b)
+        if ra != rb: padre[ra] = rb
+    frontera = set(); usa_def = {}   # (k, n) -> nodo de la red que usa / define la instruccion k
+    for n in regs:
+        out_ = [frozenset()] * n_; ent = [frozenset()] * n_; entrada = frozenset([(-1, n)])
+        work = list(range(n_ - 1, -1, -1)); enc = set(work)
+        while work:
+            k = work.pop(); enc.discard(k)
+            e = frozenset().union(*(out_[p] for p in pred[k])) if pred[k] else frozenset()
+            if k == 0: e = e | entrada
+            ent[k] = e
+            u, d = ud[k]
+            o = frozenset([(k, n)]) if (n in d or n in frontera_def[k]) else e
+            if o != out_[k]:
+                out_[k] = o
+                for j in succ[k]:
+                    if j not in enc: enc.add(j); work.append(j)
+        frontera.add((-1, n))
+        for k in range(n_):
+            u, d = ud[k]; e = ent[k]
+            usa = n in u or n in frontera_uso[k]
+            if usa:
+                if not e: frontera.add(("sin", k, n)); e = frozenset([("sin", k, n)])
+                l = list(e)
+                for v in l[1:]: une(l[0], v)
+                if n in frontera_uso[k]:
+                    for v in l: frontera.add(v)
+                usa_def[("u", k, n)] = l[0]
+            if n in d or n in frontera_def[k]:
+                if n in frontera_def[k]: frontera.add((k, n))
+                if n in u: une((k, n), usa_def[("u", k, n)])
+                usa_def[("d", k, n)] = (k, n)
+    fr = set(raiz(v) for v in frontera)
+    redes = collections.defaultdict(set)
+    for (t_, k, n), v in usa_def.items(): redes[n].add(raiz(v))
+    nuevo_n = {}; sig = 16
+    for n in sorted(redes):
+        internas = sorted((r for r in redes[n] if r not in fr), key=str)
+        if not internas or len(redes[n]) < 2: continue
+        for r in internas: nuevo_n[r] = sig; sig += 1
+    if not nuevo_n: return None
+    out = []
+    for k, x in enumerate(ins):
+        if not any("xmm" in a for a in x.args):
+            out.append(x); continue
+        u, d = ud[k]; args = list(x.args)
+        def nombre(n, pos):
+            if pos == 0 and n in d: v = usa_def.get(("d", k, n))
+            else: v = usa_def.get(("u", k, n))
+            if v is None and n in d: v = usa_def.get(("d", k, n))      # xorps x,x: el segundo operando es la misma definicion
+            r = raiz(v) if v is not None else None
+            return "xmm%d" % nuevo_n[r] if r in nuevo_n else "xmm%d" % n
+        for pos, a in enumerate(args):
+            args[pos] = XREG.sub(lambda m: nombre(int(m.group(1)), pos), a)
+        y = object.__new__(Ins); y.a, y.op, y.args, y.cmt, y.pre = x.a, x.op, args, x.cmt, x.pre
+        out.append(y)
+    return out
+
+def xmm_ud(i):
+    """(usa, define) de xmm0-3. Conservador: si no se sabe, el destino tambien se lee."""
+    a = i.args
+    if not any("xmm" in x for x in a) and "blendv" not in i.op: return 0, 0
+    u = 0
+    for x in a[1:]:
+        for m in XREG.findall(x): u |= xbit(int(m))
+    if "blendv" in i.op: u |= xbit(0)
+    dst = XREG.fullmatch(a[0]) if a else None
+    if not dst:
+        for m in XREG.findall(a[0] if a else ""): u |= xbit(int(m))
+        return u, 0
+    n = int(dst.group(1))
+    if i.op in XSELF and len(a) == 2 and a[0] == a[1]: return u & ~xbit(n), xbit(n)
+    if i.op in XFULL or (i.op in ("movss", "movsd") and len(a) == 2 and "[" in a[1]): return u, xbit(n)
+    return u | xbit(n), xbit(n)
+
+def args_resumen(fn):
+    """Datos para el punto fijo: por instruccion (usa, define, sucesores, destino directo o None, clase).
+    clase: 'c' llamada directa, 'j' salto de cola directo, None el resto. Mas el bit de xa0 que exige la vuelta (xret)."""
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    ms = fn.pe.managed_start(); out = []
+    for k, x in enumerate(ins):
+        u, d = use_def(fn, x); xu, xd = xmm_ud(x)
+        t = x.args[0] if x.args else ""; s_ = []; tg = None; cl = None
+        if x.op in ("ret", "int3"):
+            if x.op == "ret": u = ALL_MASK & ~ARGS4
+        elif x.op == "jmp":
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            for tt in fn.sw_targets.get(x.a, []):
+                if tt in idx: s_.append(idx[tt])
+            if ISADDR(t) and not (fn.b <= int(t, 16) - IMGBASE < fn.e):
+                tg = int(t, 16) - IMGBASE; cl = "j"; u = ALL_MASK & ~ARGS4
+            elif not ISADDR(t) and x.a not in fn.sw_targets: u |= ARGS4; xu |= XMM4
+        elif x.op.startswith("j") and x.op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            if k + 1 < n: s_.append(k + 1)
+        else:
+            if k + 1 < n: s_.append(k + 1)
+            if x.op == "call":
+                xd |= XMM4
+                if ISADDR(t): tg = int(t, 16) - IMGBASE; cl = "c"
+                else: xu |= XMM4
+        if k == n - 1 and x.op not in ("ret", "jmp", "int3"): u |= ARGS4; xu |= XMM4   # cae a la siguiente funcion
+        out.append((u | xu, d | xd, tuple(s_), tg, cl))
+    x0 = 0
+    if 0 not in fn.xmm_used:
+        nc, mc = calls_before(fn)
+        rets = [k for k, x in enumerate(ins) if x.op == "ret"]
+        if any(nc[k] and mc[k] for k in rets) or any(nc[k] for k in rets): x0 = xbit(0)
+    return out, x0, ms
+
+def args_lin(datos, x0, es_juego, ms, need):
+    n = len(datos); lin = [0] * n; ch = True
+    def uso(k):
+        u, d, s_, tg, cl = datos[k]
+        if tg is None: return u
+        nd = need.get(tg)
+        if tg < ms:                                   # runtime: los generales van todos; xmm, lo que lea
+            return u | ARGS4 | ((nd if nd is not None else TODOS_ARGS) & XMM4) if cl == "c" else u | TODOS_ARGS
+        if nd is None or tg not in FA: nd = TODOS_ARGS
+        return (u & ~TODOS_ARGS) | nd if cl == "c" else u | nd
+    us = [uso(k) for k in range(n)]
+    while ch:
+        ch = False
+        for k in range(n - 1, -1, -1):
+            o_ = 0
+            for s_ in datos[k][2]: o_ |= lin[s_]
+            i_ = us[k] | (o_ & ~datos[k][1])
+            if i_ != lin[k]: lin[k] = i_; ch = True
+    r = ((lin[0] if n else 0) | x0) & TODOS_ARGS
+    return r if es_juego else (r & XMM4) | ARGS4
+
+def _args_trozo(par):
+    exe, dis, trozo, fnset, cat = par
+    pe = PE(exe); load_conv(dis); CATCH.update(cat)
+    by = load_dis(dis, trozo); res = {}
+    for b, e in trozo:
+        ins = by.get(b)
+        if not ins: continue
+        if b < pe.managed_start():
+            while ins and (ins[-1].op in ("nop", "int3", "xchg", "data16", "cs") or ins[-1].op.startswith("nop")): ins = ins[:-1]
+            if not ins: continue
+        fn = Fn(pe, b, e, ins, fnset)
+        try: fn.run()
+        except Exception: continue
+        if fn.unimpl: continue
+        apto = b >= pe.managed_start() and b not in CATCH and not intrinsic(pe, b)
+        datos, x0, ms = args_resumen(fn)
+        res[b] = (apto, datos, x0, ms, sucia(fn) or lee_conservados(fn, datos), toca_xmm(fn), guarda_xmm(fn))
+    return res
+
+def sucia(fn):
+    """Puede llegar por si misma a un punto del GC o a una excepcion (sin contar sus llamadas directas): saltos o llamadas
+    indirectas, division (division por cero -> x64_fallo), int3/ud2 alcanzables, prefijos raros. Ver LIMPIAS."""
+    prev = None
+    for x in fn.ins:
+        op = x.op; t = x.args[0] if x.args else ""
+        if op in ("div", "idiv"): return True
+        if op.startswith("ud") or (op == "int3" and prev not in ("ret", "jmp", "int3", None)): return True
+        if op == "call" and not ISADDR(t): return True
+        if op == "jmp" and not ISADDR(t) and x.a not in fn.sw_targets: return True
+        if op in ("syscall", "int", "hlt", "rdtsc", "cpuid"): return True
+        prev = op
+    return False
+
+def lee_conservados(fn, datos):
+    """Lee algun registro conservado (rbx, rbp, rsi...) como dato antes de escribirlo: los funclets de CoreRT reciben el
+    rbp del padre ya puesto. Sin contar los usos que solo lo guardan (push r, mov [rsp+X],r) ni ret/saltos/llamadas
+    (las llamadas a la vista se comprueban en el punto fijo; los ayudantes del runtime por lo que leen)."""
+    csm = sum(1 << RIDX[r] for r in CALLEE); n = len(datos)
+    usa = [0] * n; dfn = [0] * n
+    for k, x in enumerate(fn.ins):
+        u, d, s_, tg, cl = datos[k]
+        if x.op in ("ret", "jmp", "call") or (x.op.startswith("j") and x.op[1:] in CC): u = 0
+        if x.op == "call" and tg is not None:
+            cv = CONV.get(tg)
+            if cv: u = cv[1]
+        if x.op == "push" and x.args and x.args[0] in CALLEE: u = 0
+        if x.op == "mov" and len(x.args) == 2 and x.args[1] in CALLEE and "[rsp" in x.args[0]: u &= ~(1 << RIDX[x.args[1]])
+        usa[k] = u & csm; dfn[k] = d & csm
+    vivo = [0] * n; ch = True
+    while ch:
+        ch = False
+        for k in range(n - 1, -1, -1):
+            o = 0
+            for j in datos[k][2]: o |= vivo[j]
+            v = usa[k] | (o & ~dfn[k])
+            if v != vivo[k]: vivo[k] = v; ch = True
+    return bool(vivo[0]) if n else False
+
+XMOV128 = ("movaps", "movups", "movdqu", "movdqa", "movapd", "movupd", "lddqu")
+XN_RE = re.compile(r"\bxmm(\d+)\b")
+
+def xmm_conductos(fn):
+    """Usos de xmm que no necesitan que el registro sea vector (en codigo seguido, sin etiquetas ni saltos en medio):
+    - almacenes de 128 bits de un xmm que se sabe 0 (xorps x,x): se guarda la constante;
+    - cargas de 128 bits cuyo valor solo se guarda entero en memoria antes de redefinirse: van por una variable aparte
+      (copias de structs de 16 bytes). Devuelve ({direccion del almacen}, {direccion: n} de cargas y almacenes)."""
+    ins = fn.ins; n = len(ins)
+    if NO_CONDUCTOS or fn.b in CATCH or not n: return set(), {}
+    dest = set()
+    for x in ins:
+        t = x.args[0] if x.args else ""
+        if (x.op == "jmp" or (x.op.startswith("j") and x.op[1:] in CC)) and ISADDR(t): dest.add(int(t, 16))
+        for tt in fn.sw_targets.get(x.a, []): dest.add(tt)
+    def xs_(x): return set(int(v) for v in XN_RE.findall(" ".join(x.args)))
+    def corta(x): return x.op in ("ret", "jmp", "call", "int3") or (x.op.startswith("j") and x.op[1:] in CC) or x.op.startswith("ud")
+    def def_total(x, r):   # escribe xmm r entero sin leerlo
+        a = x.args
+        if len(a) != 2 or a[0] != "xmm%d" % r: return False
+        if x.op in XMOV128 or x.op in ("movd", "movq"): return a[1] != a[0]
+        if x.op in ("xorps", "xorpd", "pxor") and a[1] == a[0]: return True
+        if x.op in ("movss", "movsd") and "[" in a[1] and not is_string_op(x.op, a): return True
+        return False
+    cero_st = set(); cond = {}
+    ceros = set()
+    for k, x in enumerate(ins):
+        if x.a in dest: ceros = set()
+        a = x.args
+        if x.op in XMOV128 and len(a) == 2 and "[" in a[0] and a[1].startswith("xmm") and int(a[1][3:]) in ceros:
+            cero_st.add(x.a)
+        if corta(x): ceros = set(); continue
+        if len(a) == 2 and a[0] == a[1] and x.op in ("xorps", "xorpd", "pxor") and a[0].startswith("xmm"): ceros.add(int(a[0][3:])); continue
+        if "blendv" in x.op: continue
+        if a and a[0].startswith("xmm"): ceros.discard(int(a[0][3:]))
+    succ = sucesores(fn)
+    for k, x in enumerate(ins):
+        a = x.args
+        if not (x.op in XMOV128 and len(a) == 2 and a[0].startswith("xmm") and "[" in a[1]): continue
+        r = int(a[0][3:]); sts = []; ok = False
+        for j in range(k + 1, n + 1):
+            if j == n: break
+            y = ins[j]
+            if y.a not in dest and y.op in XMOV128 and len(y.args) == 2 and "[" in y.args[0] and y.args[1] == a[0]: sts.append(y.a); continue
+            if y.a not in dest and not corta(y) and "blendv" not in y.op and r not in xs_(y): continue
+            ok = muerto_desde(fn, j, r, succ, def_total, xs_); break       # el valor ya no se lee: ni aqui ni despues
+        if ok and sts:
+            cond[x.a] = r
+            for t_ in sts: cond[t_] = r
+    return cero_st - set(cond), cond
+
+def muerto_desde(fn, j0, r, succ, def_total, xs_):
+    v = _muerto_desde(fn, j0, r, succ, def_total, xs_)
+    if XK_DEBUG and fn.b == int(XK_DEBUG, 16) and v is not True: sys.stderr.write("  conducto x%d en %X: %s\n" % (r, fn.ins[j0].a - IMGBASE, v))
+    return v is True
+
+def _muerto_desde(fn, j0, r, succ, def_total, xs_):
+    """El valor de xmm r antes de la instruccion j0 no se lee en ningun camino: en todos se redefine entero, llega a una
+    llamada directa (ABI de Windows x64: los argumentos xmm son float/double sueltos, que el JIT carga con movss/movsd,
+    nunca con una carga de 128 bits; y la llamada machaca xmm0-5, salvo los ayudantes que no tocan xmm (TRANSP, se
+    atraviesan) o los guardan (GUARDA_X, no se acepta)) o a un ret (lo que vuelve en xmm0 sale de una operacion escalar)."""
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    pila = [j0]; visto = set(); pasos = 0
+    while pila:
+        j = pila.pop()
+        if j in visto: continue
+        visto.add(j); pasos += 1
+        if pasos > 4000: return "demasiados pasos"
+        y = ins[j]; t = y.args[0] if y.args else ""
+        if y.op == "call":
+            tg = int(t, 16) - IMGBASE if ISADDR(t) else None
+            if tg is not None and tg in TRANSP: pass
+            elif tg is not None and tg not in GUARDA_X and r <= 5: continue    # llamada normal: machaca xmm0-5
+            else: return "llamada %s %s" % (y.op, t)
+        elif y.op == "ret":
+            continue        # ABI: lo que vuelve en xmm0 es un float/double de una operacion escalar; 16 bytes vuelven por rcx
+        elif y.op == "jmp" and not (ISADDR(t) and int(t, 16) in idx) and y.a not in fn.sw_targets: return "salto fuera %s" % t
+        elif "blendv" in y.op and r == 0: return "blendv"
+        elif r in xs_(y):
+            if def_total(y, r): continue
+            return "lee en %X %s %s" % (y.a - IMGBASE, y.op, ",".join(y.args))
+        if not succ[j] and not (y.op in ("jmp", "ret", "int3") or y.op.startswith("ud")): return "cae fuera"
+        pila.extend(succ[j])
+    return True
+
+def xmm_vivos(fn):
+    """Por instruccion: mascara de xmm0-15 vivos a la entrada (con la frontera de llamadas, ret y saltos fuera)."""
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    succ = sucesores(fn); T4 = 0xF
+    U = [0] * n; D = [0] * n
+    for k, x in enumerate(ins):
+        u, d = xmm_ud16(x); um = sum(1 << v for v in u); dm = sum(1 << v for v in d)
+        op = x.op; t = x.args[0] if x.args else ""
+        if op == "ret": um |= 1
+        elif op == "call":
+            tg = int(t, 16) - IMGBASE if ISADDR(t) else None
+            if tg in TRANSP: pass        # no lee ni cambia ningun xmm
+            else:
+                um |= sum(1 << v for v in fa_params(tg)[1]) if tg in FA else T4
+                dm |= 0x3F
+        elif op == "jmp" and not (ISADDR(t) and int(t, 16) in idx) and x.a not in fn.sw_targets:
+            tg = int(t, 16) - IMGBASE if ISADDR(t) else None
+            um |= sum(1 << v for v in fa_params(tg)[1]) if tg in FA else T4
+        elif k == n - 1 and not (op in ("ret", "jmp", "int3") or op.startswith("ud")): um |= T4   # cae en la siguiente
+        U[k] = um; D[k] = dm
+    vin = [0] * n; ch = True
+    while ch:
+        ch = False
+        for k in range(n - 1, -1, -1):
+            o = 0
+            for j in succ[k]: o |= vin[j]
+            v = U[k] | (o & ~D[k])
+            if v != vin[k]: vin[k] = v; ch = True
+    return vin
+
+def sucesores(fn):
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}; succ = []
+    for k, x in enumerate(ins):
+        t = x.args[0] if x.args else ""; s_ = []
+        if x.op in ("ret", "int3") or x.op.startswith("ud"): pass
+        elif x.op == "jmp":
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            for tt in fn.sw_targets.get(x.a, []):
+                if tt in idx: s_.append(idx[tt])
+        elif x.op.startswith("j") and x.op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            if k + 1 < n: s_.append(k + 1)
+        elif k + 1 < n: s_.append(k + 1)
+        succ.append(s_)
+    return succ
+
+BASE_RE = re.compile(r"\[([a-z][a-z0-9]*)(?![a-z0-9]*\*)")
+
+def punteros(fn):
+    """Cargas de 64 bits (mov r64,QWORD PTR [..]) cuyo valor llega, sin redefinirse, a usarse como base de una direccion
+    a la que se accede: ese hueco de memoria es una referencia o un puntero (codigo gestionado: el tipo del campo o del
+    hueco de pila es fijo) y en la Vita sus 32 bits altos son 0. Solo base, nunca indice (r*8); lea y nop no cuentan."""
+    ins = fn.ins; n = len(ins)
+    succ = sucesores(fn)
+    base = [0] * n; dfn = [0] * n
+    for k, x in enumerate(ins):
+        try: dfn[k] = use_def(fn, x)[1]
+        except Exception: dfn[k] = ALL_MASK
+        if x.op == "lea" or x.op.startswith("nop") or x.op.startswith("prefetch"): continue
+        for o in x.args:
+            if "[" not in o: continue
+            m = BASE_RE.search(o)
+            if m and m.group(1) in ALIAS and ALIAS[m.group(1)][1] == 64 and m.group(1) in RIDX and m.group(1) not in ("rsp", "rip"):
+                base[k] |= 1 << RIDX[m.group(1)]
+    bin_ = [0] * n; ch = True
+    while ch:
+        ch = False
+        for k in range(n - 1, -1, -1):
+            o = 0
+            for j in succ[k]: o |= bin_[j]
+            v = base[k] | (o & ~dfn[k])
+            if v != bin_[k]: bin_[k] = v; ch = True
+    res = set(); zp = {}
+    cand = sum(1 << RIDX[r] for r in R64 if r not in ("rsp",))
+    csm = sum(1 << RIDX[r] for r in CALLEE)
+    for k, x in enumerate(ins):
+        o = 0
+        for j in succ[k]: o |= bin_[j]
+        if x.op == "mov" and len(x.args) == 2:
+            d, s_ = x.args
+            if d in RIDX and d != "rsp" and s_.startswith("QWORD PTR [") and ":" not in s_ and o >> RIDX[d] & 1:
+                res.add(x.a); continue
+        if x.op in ("ret", "jmp") or (x.op.startswith("j") and x.op[1:] in CC) or x.op.startswith("ud") or x.op == "int3": continue
+        if NO_ZP: continue
+        m = o & cand & dfn[k]
+        if x.op == "call":
+            m &= 1 << RIDX["rax"]
+            if "f" in ZP_MODO: m |= o & csm      # conservados releidos de g_cs tras la llamada
+            if "c" not in ZP_MODO: m = 0
+        elif "d" not in ZP_MODO: m = 0
+        if m: zp[x.a] = [r for r in R64 if m >> RIDX[r] & 1]
+    if n and not NO_ZP and "e" in ZP_MODO:
+        e = bin_[0] & sum(1 << RIDX[r] for r in ("rcx", "rdx", "r8", "r9"))
+        if e: zp[-1] = [r for r in R64 if e >> RIDX[r] & 1]
+    fn.punteros_zp = zp
+    return res
+
+def sucios_cs(fn, body):
+    """Por instruccion: conservados modificados desde su ultimo guardado en g_cs (analisis hacia delante). Las llamadas
+    con @CSPILL@/@CSPILLALL@ guardan y dejan todo limpio; las limpias no tocan g_cs."""
+    ins = fn.ins; n = len(ins); idx = {x.a: k for k, x in enumerate(ins)}
+    csm = sum(1 << RIDX[r] for r in CALLEE)
+    succ = []
+    for k, x in enumerate(ins):
+        t = x.args[0] if x.args else ""; s_ = []
+        if x.op in ("ret", "int3") or x.op.startswith("ud"): pass
+        elif x.op == "jmp":
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            for tt in fn.sw_targets.get(x.a, []):
+                if tt in idx: s_.append(idx[tt])
+        elif x.op.startswith("j") and x.op[1:] in CC:
+            if ISADDR(t) and int(t, 16) in idx: s_.append(idx[int(t, 16)])
+            if k + 1 < n: s_.append(k + 1)
+        elif k + 1 < n: s_.append(k + 1)
+        succ.append(s_)
+    guarda = [("@CSPILL@" in c or "@CSPILLALL@" in c) for a_, c in body]
+    dfn = [use_def(fn, x)[1] & csm for x in ins]
+    ent = [0] * n; sal = [None] * n; work = list(range(n - 1, -1, -1)); enc = set(work)
+    while work:
+        k = work.pop(); enc.discard(k)
+        o = (0 if guarda[k] else ent[k]) | dfn[k]
+        if o != sal[k]:
+            sal[k] = o
+            for j in succ[k]:
+                nv = ent[j] | o
+                if nv != ent[j] or j not in enc:
+                    ent[j] = nv
+                    if j not in enc: enc.add(j); work.append(j)
+    return ent
+
+def toca_xmm(fn):
+    """La funcion (sin contar a quien llama) puede cambiar algun xmm: los usa, salta o llama por puntero, o cae en la
+    siguiente."""
+    for x in fn.ins:
+        if "blendv" in x.op or any("xmm" in t for t in x.args): return True
+        t = x.args[0] if x.args else ""
+        if x.op == "call" and not ISADDR(t): return True
+        if x.op == "jmp" and not ISADDR(t) and x.a not in fn.sw_targets: return True
+    last = fn.ins[-1] if fn.ins else None
+    return last is None or not (last.op in ("ret", "jmp", "int3") or last.op.startswith("ud"))
+
+def guarda_xmm(fn):
+    """Guarda algun xmm0-5 en la pila: ayudante que los conserva (el JIT puede tener valores vivos en ellos al llamarlo)."""
+    if fn.b >= fn.pe.managed_start(): return False      # el codigo del juego sigue la ABI: nunca conserva xmm0-5
+    for x in fn.ins:
+        a = x.args
+        if x.op in XMOV128 and len(a) == 2 and "[" in a[0] and ("rsp" in a[0] or "rbp" in a[0]) and XN_RE.fullmatch(a[1]) and int(a[1][3:]) <= 5: return True
+    return False
+
+def transparentes_todas(info):
+    """TRANSPARENTES: funciones que no cambian ningun xmm, ni ellas ni a quien llaman (las barreras de escritura, y mucho
+    codigo de enteros). Tras llamarlas, xmm0 sigue igual: el llamador no lo relee de g_x[0] ni cuenta con que se lea."""
+    tr = set(b for b, v in info.items() if not v[5])
+    ch = True
+    while ch:
+        ch = False
+        for b in list(tr):
+            for u, d, s_, tg, cl in info[b][1]:
+                if tg is None or tg in tr: continue
+                tr.discard(b); ch = True; break
+    return tr
+
+def limpias_todas(info):
+    """LIMPIAS: funciones del juego que no pueden llegar al GC ni lanzar excepciones: no sucias y solo llaman (o saltan)
+    a otras limpias o a ayudantes hoja del runtime (CONV 'L'). En la Vita el GC solo para a los hilos en sus propios puntos
+    (no hay SuspendThread), asi que durante una llamada a una limpia nadie mira g_cs: el llamador no necesita copiar en
+    g_cs sus registros conservados ni releerlos al volver (la limpia los conserva). Punto fijo maximo (vale con recursion)."""
+    lim = set(b for b, v in info.items() if v[0] and not v[4])
+    ch = True
+    while ch:
+        ch = False
+        for b in list(lim):
+            for u, d, s_, tg, cl in info[b][1]:
+                if tg is None: continue
+                if tg in lim: continue
+                cv = CONV.get(tg)
+                if cl == "c" and cv and cv[0] == "L": continue
+                lim.discard(b); ch = True; break
+    return lim
+
+def args_todos(exe, dis, nproc=8):
+    import multiprocessing
+    pe = PE(exe); fs, _ = all_funcs(pe, dis); fnset = set(b for b, e in fs)
+    cat = {}
+    if os.path.exists(dis + ".catch"):
+        for l in open(dis + ".catch"): cat[int(l.split()[0], 16)] = [int(x, 16) for x in l.split()[1:]]
+    reanuda = set(r for v in cat.values() for r in v)
+    fs = sorted(fs); k = (len(fs) + nproc - 1) // nproc
+    with multiprocessing.Pool(nproc) as p:
+        partes = p.map(_args_trozo, [(exe, dis, fs[i:i + k], fnset, cat) for i in range(0, len(fs), k)])
+    info = {}
+    for q in partes: info.update(q)
+    for b, v in info.items():
+        if v[0] and b not in reanuda: FA.add(b)
+    need = {b: 0 for b in info}
+    quien = collections.defaultdict(set)
+    for b, (apto, datos, x0, ms, _s, _t, _g) in info.items():
+        for u, d, s_, tg, cl in datos:
+            if tg is not None and tg in info: quien[tg].add(b)
+    work = list(info); enc = set(work)
+    while work:
+        b = work.pop(); enc.discard(b)
+        apto, datos, x0, ms, _s, _t, _g = info[b]
+        nv = args_lin(datos, x0, b in FA, ms, need)
+        if nv != need[b]:
+            need[b] = nv
+            for c in quien[b]:
+                if c not in enc: enc.add(c); work.append(c)
+    lim = limpias_todas(info); tr = transparentes_todas(info)
+    gu = set(b for b, v in info.items() if v[6]); ch = True     # guarda xmm0-5, ella o aquella a la que salta (stubs)
+    while ch:
+        ch = False
+        for b, v in info.items():
+            if b in gu: continue
+            if any(tg in gu and cl != "c" for u, d, s_, tg, cl in v[1] if tg is not None): gu.add(b); ch = True
+    return {b: (need[b], b in FA, b in lim, b in tr, b in gu) for b in info}
+
+FA_M = re.compile(r"@FA([0-9A-F]+):(rsp-8|rsp)@")
+def fa_llamada(b, sp, xarg):
+    g_, x_ = fa_params(b)
+    return "fa_%X(%s,H%s)" % (b, sp, "".join("," + r for r in g_) + "".join("," + xarg(n) for n in x_))
+
+def load_args(dis):
+    p = dis + ".args"
+    if os.path.exists(p) and not os.environ.get("X64C_SIN_ARGS"):
+        for l in open(p):
+            c = l.split(); b = int(c[0], 16); NEED[b] = int(c[1], 16)
+            if c[2] == "E": FA.add(b)
+            if "L" in c[3:] and not os.environ.get("X64C_SIN_LIMPIAS"): LIMPIAS.add(b)
+            if "T" in c[3:] and not NO_TRANSP: TRANSP.add(b)
+            if "S" in c[3:]: GUARDA_X.add(b)
+
+# Intrinsecos: funciones diminutas del runtime de .NET que la fisica llama millones de veces (MathF.Max/Min: 38 % de las
+# instrucciones del hilo de fisica en jungle). Cuerpo en C escrito a mano con la misma semantica exacta del codigo x64
+# (NaN, -0/+0); solo si la funcion es exactamente la esperada (firma de operaciones y operandos), si no se traduce normal.
+_MAX_OPS = ("push rax|ucomiss xmm0,xmm1|ja +d|ucomiss xmm0,xmm0|jp +d|je +12|add rsp,0x8|ret|ucomiss xmm0,xmm1|jp +33|jne +33|"
+            "movss DWORDPTR[rsp+0x4],xmm0|cmp DWORDPTR[rsp+0x4],0x0|jl +2b|add rsp,0x8|ret|movaps xmm0,xmm1|add rsp,0x8|ret|movaps xmm0,xmm1|add rsp,0x8|ret")
+_MIN_OPS = ("push rax|ucomiss xmm1,xmm0|ja +d|ucomiss xmm0,xmm0|jp +d|je +12|add rsp,0x8|ret|ucomiss xmm0,xmm1|jp +33|jne +33|"
+            "movss DWORDPTR[rsp+0x4],xmm0|cmp DWORDPTR[rsp+0x4],0x0|jl +2e|movaps xmm0,xmm1|add rsp,0x8|ret|add rsp,0x8|ret|movaps xmm0,xmm1|add rsp,0x8|ret")
+INTRINSECOS = {
+    # MathF.Max: x>y o x NaN -> x; distintos (o y NaN) -> y; iguales -> y si x es negativo (-0 frente a +0), si no x
+    "max": (_MAX_OPS, "if (x > y || x != x) r = x; else if (x != y) r = y; else r = ((int32_t)BITS32(x) < 0) ? y : x;"),
+    # MathF.Min: y>x o x NaN -> x; distintos (o y NaN) -> y; iguales -> x si x es negativo, si no y
+    "min": (_MIN_OPS, "if (y > x || x != x) r = x; else if (x != y) r = y; else r = ((int32_t)BITS32(x) < 0) ? x : y;"),
+}
+
+def intrinseco(fn):
+    """Cuerpo C de la funcion si es un intrinseco reconocido (por su codigo entero, saltos relativos al inicio), o None."""
+    if len(fn.ins) > 40: return None
+    def norm(x):
+        t = ",".join(x.args).replace(" ", "")
+        if x.op.startswith("j"):
+            try: t = "+%x" % (int(t, 16) - IMGBASE - fn.b)
+            except ValueError: pass
+        return (x.op + " " + t) if t else x.op
+    firma = "|".join(norm(x) for x in fn.ins if x.op not in ("nop", "int3"))
+    for k, (o, cuerpo) in INTRINSECOS.items():
+        if firma == o: return k, cuerpo
+    return None
+
+def fa_params(b):
+    m = NEED[b]
+    return [r for r in ("rcx", "rdx", "r8", "r9") if m >> RIDX[r] & 1], [n for n in range(4) if m & xbit(n)]
+
+def fa_proto(b):
+    g, x = fa_params(b)
+    return "uint64_t fa_%X(GSP rsp, struct x64_hilo *H%s);" % (b, "".join(", uint64_t " + r for r in g) + "".join(", double xa%d" % n for n in x))
+
+
 def main():
     if sys.argv[1] == "--conv":
         pe = PE(sys.argv[2]); fs, _ = all_funcs(pe, sys.argv[3]); cv = conv_runtime(pe, sys.argv[3], fs, set(b for b, e in fs))
@@ -1333,6 +2307,14 @@ def main():
         with open(sys.argv[3] + ".catch", "w") as f:
             for b in sorted(cs): f.write("%X %s\n" % (b, " ".join("%X" % x for x in sorted(cs[b]))))
         print("funciones con catch: %d, puntos de reanudacion: %d" % (len(cs), sum(map(len, cs.values())))); return
+    if sys.argv[1] == "--args":
+        load_conv(sys.argv[3]); r = args_todos(sys.argv[2], sys.argv[3])
+        with open(sys.argv[3] + ".args", "w") as f:
+            for b, (m, a, l, t, g) in sorted(r.items()): f.write("%X %X %s%s%s%s\n" % (b, m, "E" if a else "-", " L" if l else "", " T" if t else "", " S" if g else ""))
+        fa = [m for m, a, l, t, g in r.values() if a]
+        print("limpias (sin GC ni excepciones): %d" % sum(1 for m, a, l, t, g in r.values() if l))
+        print("transparentes (no cambian ningun xmm): %d; guardan xmm0-5: %d" % (sum(1 for m, a, l, t, g in r.values() if t), sum(1 for m, a, l, t, g in r.values() if g)))
+        print("argumentos: %d funciones, %d como fa_; media de argumentos leidos %.2f de 8" % (len(r), len(fa), sum(bin(m).count("1") for m in fa) / max(1, len(fa)))); return
     if sys.argv[1] == "--extra":
         pe = PE(sys.argv[2]); fs, n = all_funcs(pe, sys.argv[3]); print("funciones extra sin .pdata:", n); return
     exe, dis, outd = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1341,7 +2323,7 @@ def main():
     maxc = int(sys.argv[5]) if len(sys.argv) > 5 else 1 << 20
     pe = PE(exe)
     funcs, _ = all_funcs(pe, dis)
-    load_conv(dis)
+    load_conv(dis); load_args(dis)
     if os.path.exists(dis + ".catch"):
         for l in open(dis + ".catch"): CATCH[int(l.split()[0], 16)] = [int(x, 16) for x in l.split()[1:]]
     mva, msz = pe.secs[".managed"][0:2] if ".managed" in pe.secs else (0, 0)
@@ -1373,6 +2355,7 @@ def main():
         stats["funcs"] += 1; stats["ins"] += n; xbytes += e - b
         stats["unimpl"] += sum(fn.unimpl.values()); unimpl.update(fn.unimpl)
         decls = "".join("uint64_t %s(X64_P);\n" % x for x in sorted(fn.ext) if x != "f_%X" % b)
+        decls += "".join(fa_proto(x) + "\n" for x in sorted(fn.fa_ext) if x != b)
         cur.append(decls + src); cursz += len(src)
         if cursz > maxc: flush()
     flush()

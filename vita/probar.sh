@@ -2,7 +2,7 @@
 # Instala y prueba en la Vita (dentro de WSL). Uso: probar.sh <vpk|-> <segundos> ["VAR=valor VAR=valor"] ["argumentos del juego"]
 # Antes: vita_reserva.sh tomar <n> "Carrion Vita"; despues: soltar. Espera con la app abierta, la cierra y recoge el registro.
 set -u
-A="${LANZADOR:-$HOME/wsl-agent-61.sh}"; VPK="$1"; SEG="$2"; ENT="${3:-}"; ARGS="${4:--disablemods}"
+A="${LANZADOR:-$HOME/wsl-agent-seasalt.sh}"; VPK="$1"; SEG="$2"; ENT="${3:-}"; ARGS="${4:--disablemods}"   # por defecto la .62, la consola de Carrion
 T=$(date +%H%M%S); OUT=/mnt/d/Proyectos/CarrionVita/work/medidas; mkdir -p "$OUT"; D=ux0:data/carrion; ID=CRRN00001; TMP=$(mktemp -d)
 q() { "$A" "$@" 2>&1 | tail -c "${N:-160}"; echo; }
 sube() { q fs upload --yes "$1" "$2.$T"; "$A" fs move "$2" "$D/viejo/$(basename "$2").$T" >/dev/null 2>&1; q fs move "$2.$T" "$2"; }   # subir encima no surte efecto

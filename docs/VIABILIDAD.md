@@ -65,7 +65,7 @@ El .exe trae tabla de reubicaciones (`.reloc`), así que se puede cargar **por d
 
 ## 7. Decisiones técnicas ya fijadas
 - **Render: vitaGL.** El juego usa OpenGL (MonoGame DesktopGL); vkvita no aplica (no es Vulkan) y sceGxm nativo obligaría a reescribir todo el dibujo de MonoGame sin ganancia medida. Requiere `libshacccg.suprx` en `ur0:data/`.
-- **Relojes por defecto 500 MHz CPU / 222 MHz GPU**: los subes tú con PSVshell. Más calor y posible desgaste.
+- **Relojes**: el juego pide 444 MHz CPU / 222 GPU al arrancar (decisión del usuario, 16-12); con PSVshell se puede llegar a 500. Más calor y posible desgaste.
 - **Núcleos:** juego + envío de dibujo en otro núcleo (mejora de Rivals) + audio + cargador; el 4.º con CapUnlocker.
 - **Filtro "Togsvik":** no encuentro qué es. No se implementa hasta confirmarlo contigo.
 

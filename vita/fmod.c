@@ -135,10 +135,11 @@ struct arr { void *(*fn)(void *); void *arg; };
 /* Hilos de FMOD: subnormales a cero (FZ, bit 24), como el NEON. La VFP del Cortex-A9 los trata despacio y las colas de la
  * reverberacion estan llenas de ellos. Solo afecta al audio; los hilos del juego siguen sin FZ. CARRION_FMODFZ=0 lo quita. */
 static uint32_t g_fpscr = 1u << 24;
+static int g_fmod_af = 7;                             /* CARRION_FMOD_AFINIDAD: mascara de nucleos de los hilos de FMOD */
 static int arranca(SceSize n, void *p) { (void)n; struct arr a = *(struct arr *)p; __asm__ volatile("vmsr fpscr, %0" :: "r"(g_fpscr)); a.fn(a.arg); return sceKernelExitDeleteThread(0); }
 static int b_create(int *t, const uint32_t *a, void *(*fn)(void *), void *arg) {
     uint32_t pila = a && a[2] ? a[2] : 256u << 10; if (pila < 64u << 10) pila = 64u << 10;
-    SceUID h = sceKernelCreateThread("fmod", arranca, 100, (pila + 0xFFF) & ~0xFFFu, 0, 7 << 16, NULL);
+    SceUID h = sceKernelCreateThread("fmod", arranca, 100, (pila + 0xFFF) & ~0xFFFu, 0, g_fmod_af << 16, NULL);
     if (h < 0) { bench_log("[fmod] no se pudo crear un hilo: 0x%08X\n", h); return EAGAIN; }
     struct arr x = { fn, arg }; *t = h; sceKernelStartThread(h, sizeof x, &x); return 0;
 }
@@ -671,7 +672,7 @@ xfn fmod_nativa(const char *n) { if (!g_listo) return 0; for (unsigned i = 0; i 
  * CARRION_SINSONIDO=1 lo salta; CARRION_FMOD_MB fija esa memoria (por defecto 56 MiB); CARRION_FMODL=1 usa las bibliotecas con registro. */
 void fmod_prepara(void) {
     char b[16]; if (os_entorno("CARRION_SINSONIDO", b, sizeof b) > 0) { bench_log("[fmod] sin sonido (CARRION_SINSONIDO)\n"); return; }
-    g_reg = os_entorno("CARRION_FMODREG", b, sizeof b) > 0; if (os_entorno("CARRION_FMOD_HZ", b, sizeof b) > 0) g_hz = atoi(b); if (os_entorno("CARRION_FMODFZ", b, sizeof b) > 0 && b[0] == '0') g_fpscr = 0; int L = os_entorno("CARRION_FMODL", b, sizeof b) > 0;
+    g_reg = os_entorno("CARRION_FMODREG", b, sizeof b) > 0; if (os_entorno("CARRION_FMOD_HZ", b, sizeof b) > 0) g_hz = atoi(b); if (os_entorno("CARRION_FMOD_AFINIDAD", b, sizeof b) > 0) g_fmod_af = atoi(b); if (os_entorno("CARRION_FMODFZ", b, sizeof b) > 0 && b[0] == '0') g_fpscr = 0; int L = os_entorno("CARRION_FMODL", b, sizeof b) > 0;
     SceIoStat st; if (sceIoGetstat(RAIZ "/fmod/libfmod.so", &st) < 0) { bench_log("[fmod] no esta " RAIZ "/fmod/libfmod.so: el juego ira mudo\n"); return; }
     sceKernelCreateLwMutex(&g_cg, "fmod_ini", 2, 0, NULL);
     g_fmod.nombre = L ? "libfmodL.so" : "libfmod.so"; g_studio.nombre = L ? "libfmodstudioL.so" : "libfmodstudio.so";

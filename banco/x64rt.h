@@ -5,10 +5,12 @@
 #include <math.h>
 
 typedef union { float f[4]; double d[2]; uint32_t u32[4]; uint64_t u64[2]; uint8_t u8[16]; int8_t s8[16]; uint16_t u16[8]; int16_t s16[8]; int32_t s32[4]; } X128;
-typedef struct __attribute__((packed)) { uint8_t v; } P8;
-typedef struct __attribute__((packed)) { uint16_t v; } P16;
-typedef struct __attribute__((packed)) { uint32_t v; } P32;
-typedef struct __attribute__((packed)) { uint64_t v; } P64;
+/* memoria del juego sin alinear: escalares con alineacion 1 (no struct packed): con struct packed, GCC 15 parte en bytes
+   (strb) cualquier constante que se guarda, p. ej. M64(x)=0 eran 8 strb; asi sale un str por palabra, como con los valores */
+typedef uint8_t U8U __attribute__((aligned(1)));
+typedef uint16_t U16U __attribute__((aligned(1)));
+typedef uint32_t U32U __attribute__((aligned(1)));
+typedef uint64_t U64U __attribute__((aligned(1)));
 /* .NET alinea los campos float/double a 4 u 8 bytes: con X64_FP_ALIGNED (por defecto) se leen con VLDR directo.
    Riesgo: un movss/movsd sobre direccion desalineada daria fallo de alineacion en ARM. Definir X64_FP_UNALIGNED para el modo seguro. */
 #ifdef X64_FP_UNALIGNED
@@ -19,6 +21,21 @@ typedef struct __attribute__((packed, aligned(4))) { float v; } PF32;
 typedef struct __attribute__((packed, aligned(4))) { double v; } PF64;
 #endif
 typedef struct __attribute__((packed)) { X128 v; } PV;
+/* xmm que solo lleva una copia de 16 bytes o un cero (x64c.py, xmm_conductos): en ARM por NEON, vld1/vst1 sin alinear */
+#if defined(__ARM_NEON) && !defined(X64_PTR64)
+#include <arm_neon.h>
+typedef uint8x16_t XT16;
+#define XT_LD(a)    vld1q_u8((const uint8_t *)HP(a))
+#define XT_ST(a, x_) vst1q_u8((uint8_t *)HP(a), (x_))
+#define XT_CERO     vdupq_n_u8(0)
+#else
+typedef X128 XT16;
+#define XT_LD(a)    (((PV*)HP(a))->v)
+#define XT_ST(a, x_) ((((PV*)HP(a))->v) = (x_))
+#define XT_CERO     ((X128){ .u64 = { 0, 0 } })
+#endif
+/* Hueco de la pila del x64 hecho variable local (x64c.py, huecos): mismos bits que en memoria, en registros. */
+typedef union { uint8_t u8; uint16_t u16; uint32_t u32; float f; uint64_t u64; double d; uint32_t w2[2]; float f2[2]; } X64S;
 
 /* Vita: las direcciones del juego caben en 32 bits (imagen y monticulo por debajo de 4 GB).
    Arnes de PC (X64_PTR64): punteros de 64 bits, porque las DLL reales devuelven memoria en cualquier sitio. */
@@ -37,10 +54,29 @@ typedef uint32_t GADDR;
 #else
 #define X64_TLS
 #endif
-#define M8(a)   (((P8*)HP(a))->v)
-#define M16(a)  (((P16*)HP(a))->v)
-#define M32(a)  (((P32*)HP(a))->v)
-#define M64(a)  (((P64*)HP(a))->v)
+#define M8(a)   (*(U8U*)HP(a))
+#define M16(a)  (*(U16U*)HP(a))
+#define M32(a)  (*(U32U*)HP(a))
+#define M64(a)  (*(U64U*)HP(a))
+/* carga de 64 bits que el traductor sabe puntero (x64c.py, punteros): en la Vita los 32 bits altos son 0.
+   ZP(x): registro que el traductor sabe puntero (su valor llega a usarse como base de una direccion) */
+#if defined(X64_PTR64) && defined(X64_COMPRUEBA_PUNTEROS)
+uint64_t x64_mp_pc(uint64_t a);   /* arnes: avisa si lo cargado no es 0 ni apunta a memoria (runtime/win32mini.c) */
+#define MP(a)   x64_mp_pc((uint64_t)(a))
+#define ZP(x)   (x)
+#elif defined(X64_PTR64)
+#define MP(a)   M64(a)
+#define ZP(x)   (x)
+#elif defined(X64_COMPRUEBA_PUNTEROS)
+void x64_mp_mal(uint32_t dir, uint32_t alto, void *donde);
+static inline uint64_t x64_mp(uint32_t a) { uint32_t hi = M32(a + 4); if (hi) x64_mp_mal(a, hi, __builtin_return_address(0)); return M32(a); }
+static inline uint64_t x64_zp(uint64_t x) { if (x >> 32) x64_mp_mal(0, (uint32_t)(x >> 32), __builtin_return_address(0)); return (uint32_t)x; }
+#define MP(a)   x64_mp((uint32_t)(a))
+#define ZP(x)   x64_zp(x)
+#else
+#define MP(a)   ((uint64_t)M32(a))
+#define ZP(x)   ((uint64_t)(uint32_t)(x))
+#endif
 #define MF32(a) (((PF32*)HP(a))->v)
 #define MF64(a) (((PF64*)HP(a))->v)
 #define MV(a)   (((PV*)HP(a))->v)
@@ -61,7 +97,8 @@ struct x64_hilo { uint64_t cs[9]; uint64_t ain[3]; X128 x[4]; GADDR teb; struct 
 struct x64_marco { uint32_t lo, hi; xfn cuerpo; uint32_t pila, rbp; };
 struct x64_catch { struct x64_catch *prev; const struct x64_marco *m; GSP sp; void *jb[5]; uint64_t cs[8]; };   /* cs: registros conservados al entrar, para x64_fallo */
 uint64_t x64_con_catch(const struct x64_marco *m, X64_P);
-void x64_fallo(struct x64_hilo *H, uint32_t codigo) __attribute__((noreturn));   /* fallo de memoria o division por cero -> excepcion de .NET */
+void x64_fallo(struct x64_hilo *H, uint32_t codigo) __attribute__((noreturn));
+void x64_limpia_mal(struct x64_hilo *H, uint32_t llamada, uint32_t destino);   /* depuracion de LIMPIAS (X64C_COMPRUEBA_LIMPIAS) */   /* fallo de memoria o division por cero -> excepcion de .NET */
 void x64_reanudar(struct x64_hilo *H, GSP sp, uint64_t pc) __attribute__((noreturn));
 #define g_cs (H->cs)      /* registros conservados, visibles para el GC; [8]: epoca del GC (solo con X64C_EPOCA) */
 #define g_ain (H->ain)    /* rax, r10, r11 de entrada para ayudantes del runtime (__chkstk, despacho de interfaces) */
@@ -102,6 +139,13 @@ extern X64_TLS uint32_t g_traza_n;
 #else
 #define X64_ENTRY(r, s, c) do { struct x64_traza *t_ = &g_traza[g_traza_n++ & 63]; t_->rva = (r); t_->rsp = (uint64_t)(s); t_->rcx = (c); } while (0)
 #endif
+#elif defined(X64_MUESTRA)
+/* muestreo en la Vita (vita/main.c, CARRION_MUESTRA): la funcion traducida que esta corriendo en el hilo vigilado. Al salir
+   se vuelve a la del llamador, para que el tiempo tras una llamada (y el de las nativas) no se cuente a la ultima llamada. */
+extern struct x64_hilo *volatile x64_muestra_h; extern volatile uint32_t x64_rva_actual;
+static inline uint32_t x64_mu_entra(uint32_t r) { uint32_t p = x64_rva_actual; x64_rva_actual = r; return p; }
+static inline void x64_mu_sale(uint32_t *p) { if (*p != 0xFFFFFFFFu) x64_rva_actual = *p; }
+#define X64_ENTRY(r, s, c) uint32_t mu_ __attribute__((cleanup(x64_mu_sale))) = H == x64_muestra_h ? x64_mu_entra(r) : 0xFFFFFFFFu
 #else
 #define X64_ENTRY(r, s, c) ((void)0)
 #endif

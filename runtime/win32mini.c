@@ -251,7 +251,7 @@ struct obj {
 #define MAGIA 0x4F424A31u
 #define HND(o) ((uint64_t)(uintptr_t)(o))
 #define SIEMPRE 0xFFFFFFFFu
-struct espera { struct espera *sig; struct obj **o; int n, todos; struct obj *yo; uint64_t dir; int res; uint64_t t_aviso; };   /* n 0: espera a una direccion */
+struct espera { struct espera *sig; struct obj **o; int n, todos; struct obj *yo; uint64_t dir; int res; uint64_t t_aviso; uint32_t quien; };   /* n 0: espera a una direccion */
 static os_cerrojo g_l; static struct espera *g_cola; static volatile int g_nobj;
 /* esperas que duermen: [0] hilo principal, [1] los demas; tiempo dormido y retraso desde el aviso hasta despertar (100 ns) */
 static uint32_t g_esp_principal, g_esp_n[2], g_desp_n[2]; static uint64_t g_esp_t[2], g_desp_t[2], g_desp_max[2];
@@ -300,7 +300,7 @@ static void encola(struct espera *w) { struct espera **p = &g_cola; while (*p) p
 static void avisa(void) {           /* con g_l cerrado: algun objeto cambio */
     for (struct espera **p = &g_cola; *p;) {
         struct espera *w = *p;
-        if (w->n && intenta(w)) { os_sem *s = w->yo->sem; *p = w->sig; w->t_aviso = os_reloj(); os_sem_sube(s); } else p = &w->sig;
+        if (w->n && intenta(w)) { os_sem *s = w->yo->sem; *p = w->sig; w->t_aviso = os_reloj(); w->quien = os_hilo_id(); os_sem_sube(s); } else p = &w->sig;
     }
 }
 static void avisa_dir(uint64_t dir, int todos) {
@@ -316,18 +316,32 @@ static int aguarda(struct espera *w, uint32_t ms) {
     if (w->res < 0) { for (struct espera **p = &g_cola; *p; p = &(*p)->sig) if (*p == w) { *p = w->sig; break; } os_abrir(&g_l); return -1; }
     os_abrir(&g_l); os_sem_baja(w->yo->sem, SIEMPRE); return w->res;      /* llego justo al agotarse */
 }
+/* detalle de las esperas del hilo principal: quien la pide (rva con CARRION_MUESTRA), objeto, plazo, quien despierta */
+#ifdef __vita__
+extern volatile uint32_t x64_rva_actual;
+#else
+static volatile uint32_t x64_rva_actual;   /* en el arnes de PC no hay muestreador */
+#endif
+struct det_esp { uint32_t rva, ms, quien, n, agot; int tipo, nobj; void *o0; uint64_t t; };
+static struct det_esp g_det[24]; static int g_ndet;
+static void det_apunta(struct espera *w, uint32_t ms, uint64_t t, int r) {
+    uint32_t rva = x64_rva_actual, q = r < 0 ? 0 : w->quien; int i;
+    for (i = 0; i < g_ndet; i++) if (g_det[i].rva == rva && g_det[i].o0 == w->o[0] && g_det[i].ms == ms && g_det[i].quien == q) break;
+    if (i == g_ndet) { if (g_ndet == 24) return; g_ndet++; g_det[i] = (struct det_esp){ rva, ms, q, 0, 0, w->o[0]->tipo, w->n, w->o[0], 0 }; }
+    g_det[i].n++; g_det[i].t += t; if (r < 0) g_det[i].agot++;
+}
 static uint32_t espera(struct x64_hilo *H, uint32_t n, const uint64_t *hs, int todos, uint32_t ms) {
     caos();
     struct obj *o[64]; if (n < 1 || n > 64) { T_ERR = 87; return 0xFFFFFFFFu; }
     for (uint32_t i = 0; i < n; i++) { o[i] = de(H, hs[i]); if (!o[i]) { bench_log("[capa] espera con handle invalido 0x%llX\n", (unsigned long long)hs[i]); T_ERR = 6; return 0xFFFFFFFFu; } }
-    struct espera w = { NULL, o, (int)n, todos, yo(H), 0, -1 };
+    struct espera w = { NULL, o, (int)n, todos, yo(H), 0, -1, 0, 0 };
     os_cerrar(&g_l);
     if (intenta(&w)) { os_abrir(&g_l); return (uint32_t)w.res; }
     if (!ms) { os_abrir(&g_l); return 0x102; }
     for (uint32_t i = 0; i < n; i++) coge(o[i]);
     encola(&w); os_abrir(&g_l);
     uint64_t t0 = os_reloj(); int r = aguarda(&w, ms); uint64_t t1 = os_reloj();
-    { int k = w.yo->id == g_esp_principal ? 0 : 1; g_esp_n[k]++; g_esp_t[k] += t1 - t0; if (w.t_aviso && t1 > w.t_aviso) { uint64_t d = t1 - w.t_aviso; g_desp_n[k]++; g_desp_t[k] += d; if (d > g_desp_max[k]) g_desp_max[k] = d; } }
+    { int k = w.yo->id == g_esp_principal ? 0 : 1; g_esp_n[k]++; g_esp_t[k] += t1 - t0; if (!k) det_apunta(&w, ms, t1 - t0, r); if (w.t_aviso && t1 > w.t_aviso) { uint64_t d = t1 - w.t_aviso; g_desp_n[k]++; g_desp_t[k] += d; if (d > g_desp_max[k]) g_desp_max[k] = d; } }
     for (uint32_t i = 0; i < n; i++) deja(o[i]);
     return r < 0 ? 0x102 : (uint32_t)r;
 }
@@ -455,7 +469,13 @@ W(CreateFileW) {           /* ruta, acceso, compartir, sa, disposicion, flags, p
     if (d == 2) m |= OS_CREAR | OS_VACIAR;
     if (d == 4) m |= OS_CREAR;
     if (d == 5) m |= OS_VACIAR;
-    void *f = os_abre(ruta(rcx, b, sizeof b), m, &e); T_ERR = (uint32_t)e;
+    ruta(rcx, b, sizeof b);
+    {   /* CARRION_SUSTITUYE=final=ruta: solo pruebas, abre otro archivo cuando la ruta acaba asi (p. ej. un nivel recortado) */
+        static char sus[600]; static int ns = -1; if (ns < 0) ns = os_entorno("CARRION_SUSTITUYE", sus, sizeof sus);
+        char *ig = ns > 0 ? strchr(sus, '=') : NULL; size_t lf = ig ? (size_t)(ig - sus) : 0, lb = strlen(b);
+        if (ig && lb >= lf && !memcmp(b + lb - lf, sus, lf) && strlen(ig + 1) < sizeof b) { bench_log("[capa] sustituye %s\n", corta(b)); strcpy(b, ig + 1); }
+    }
+    void *f = os_abre(b, m, &e); T_ERR = (uint32_t)e;
     if (!f) { bench_log("[capa] no abre \"%s\": error %d\n", corta(b), e); return INVALIDO; }
     struct obj *o = nuevo(O_ARCHIVO); o->f = f; return HND(o);
 }
@@ -682,6 +702,9 @@ W(RtlVirtualUnwind) {            /* tipo, base, pc, entrada, contexto, &datos, &
         return base + M32(fin);
     }
 }
+void x64_limpia_mal(struct x64_hilo *H, uint32_t llamada, uint32_t destino) {   /* una llamada "limpia" llego al runtime */
+    static int n; (void)H; if (n++ < 40) bench_log("[limpias] la llamada en rva 0x%X a 0x%X paso por el runtime\n", llamada, destino);
+}
 W(RtlCaptureContext) {           /* vista del juego: vuelta a la funcion que llamo */
     uint64_t ctx = rcx; memset(P(ctx), 0, 1232); M32(ctx + 0x30) = 0x10000F; M32(ctx + 0x34) = 0x1F80;
     CTX_RIP = M64(rsp); CTX_R(4) = rsp + 8; CTX_R(1) = rcx; CTX_R(2) = rdx; CTX_R(8) = r8; CTX_R(9) = r9;
@@ -759,6 +782,9 @@ uint64_t w32_peb(void) {
 void w32_informe(void) {
     for (int k = 0; k < 2; k++) if (g_esp_n[k]) { bench_log("[capa] esperas que duermen (%s): %u, %llu ms dormido; despertar tras el aviso: media %llu us, max %llu us\n", k ? "otros hilos" : "hilo principal", g_esp_n[k], (unsigned long long)(g_esp_t[k] / 10000), (unsigned long long)(g_desp_n[k] ? g_desp_t[k] / g_desp_n[k] / 10 : 0), (unsigned long long)(g_desp_max[k] / 10));
         g_esp_n[k] = g_desp_n[k] = 0; g_esp_t[k] = g_desp_t[k] = g_desp_max[k] = 0; }
+    for (int i = 0; i < g_ndet; i++) bench_log("[espera] rva %X objeto %p (tipo %d, %d obj) plazo %d ms: %u veces, %llu ms, %u agotadas, despierta 0x%X\n",
+        g_det[i].rva, g_det[i].o0, g_det[i].tipo, g_det[i].nobj, (int)g_det[i].ms, g_det[i].n, (unsigned long long)(g_det[i].t / 10000), g_det[i].agot, g_det[i].quien);
+    g_ndet = 0;
     bench_log("[capa] memoria: reservado %llu MiB (max %llu), entregado %llu MiB (max %llu), monticulo %llu KiB; %d objetos; vigilancia de escrituras rechazada %u veces\n",
               (unsigned long long)g_res >> 20, (unsigned long long)g_res_max >> 20, (unsigned long long)g_ent >> 20, (unsigned long long)g_ent_max >> 20, (unsigned long long)(g_mon >> 10), g_nobj, g_vigila);
 }

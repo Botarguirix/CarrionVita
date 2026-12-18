@@ -4,6 +4,7 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 if ($Limpiar) { Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $flags = @("-O1", "-DX64_PTR64", "-DX64_THREADS", "-DX64_TRAZA", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", "D:\Proyectos\CarrionVita\tools")
+if ($env:X64_COMPRUEBA_PUNTEROS) { $flags += "-DX64_COMPRUEBA_PUNTEROS" }   # MP() avisa de cargas estrechadas que no son punteros
 if ($Perfil) { $flags += "-DX64_PERFIL" }   # usar con -Src work\full_perfil (tools/perfil_c.py) y -Out work\arnes_perfil
 $t0 = Get-Date
 # objetos huerfanos (su .c ya no existe tras retraducir): fuera

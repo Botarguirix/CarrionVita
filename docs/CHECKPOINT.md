@@ -90,7 +90,7 @@ pwsh vita/construir.ps1 [-Capa]                                                 
 - El usuario no juega: la IA maneja la Vita en remoto.
 - En su PC, nunca a pantalla completa ni moviendo su ratón.
 - Commit y push solo cuando lo pida. Nada del juego en el repositorio, que es público.
-- Los relojes los sube él (PSVshell), con aviso de calor y desgaste. Decir "funciona" solo de lo visto en la Vita.
+- Relojes (decisión del usuario, 16-12): el juego pide por su cuenta 444 CPU / 222 bus / 222 GPU / 166 xbar MHz, como el port de Alice; solo sube, nunca baja (si PSVshell ya da más, se queda). `CARRION_RELOJ=cpu:bus:gpu:xbar` los cambia y `CARRION_RELOJ=0` deja los del sistema. Decir "funciona" solo de lo visto en la Vita.
 
 ## 15-12, tarde: bloqueo B sigue
 
@@ -156,3 +156,34 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - L = LT (rugido/correr), R = RT (agarrar/atacar), Cuadrado = RB (ofensiva), Círculo = B y LB (defensiva), Cruz = A, Triángulo = Y, Start/Select = Start/Back. Sin táctil.
 - Visto: Cruz (guardar), Círculo y Cuadrado llegan; L y R llegan con pulsación física (el agente no envía R). Falta ver LB/RB con habilidades desbloqueadas.
 - `CARRION_MANDO=1` anota cada cambio de botones. `CoCreateInstance` responde «clase no registrada» (vuelta al menú sin comprobar).
+
+## Física y bucle del juego (16-12-2026, .62 a 444 MHz, jungle sin sonido)
+- El bucle (`f_362E40`, desde `EngineSystem`) va a paso fijo de 1/60 s y hace como mucho 2 pasos del mundo (`f_363390`) por fotograma; el tiempo que no cabe se tira. Por debajo de 30 fps el juego va a cámara lenta (a 17 fps, ~57 % de la velocidad real). Llegar a 30 fps es lo que lo pone a velocidad normal.
+- Cada paso: el hilo principal hace `GameWorld[26]`, despierta al hilo de física (el que arranca en rva 0x686C70) y le espera; el hilo de física pasa el 55 % del tiempo esperando trabajo. Su trabajo real en la Vita: `469060` ~25 %, `449AB0` (fase ancha: celdas de la rejilla y máscaras) ~23 %, `447FB0` ~12 %, MathF.Max/Min ~7 %.
+- La física es casi toda de la criatura: quitar el decorado solo baja las uniones un 1 %.
+- Traductor: intrínsecos `MathF.Max/Min` (reconocidos por su código entero; probados bit a bit contra el original en 20 M pares) y fusión de `cmp`/`test` con el salto, `setcc` o `cmov` siguiente (`X64C_SIN_FUSION=1` la quita). Jungle: 16,3 -> 17,3 fps; arnés de PC sin excepciones.
+- Llamadas limpias (17-12): `--args` marca con `L` las funciones que no pueden llegar al GC ni lanzar (sin llamadas indirectas, divisiones ni int3/ud2; solo llaman a otras limpias o a ayudantes hoja del runtime; no leen conservados como dato, p. ej. funclets que heredan rbp). Sus llamadas no copian conservados en `g_cs` ni los releen. Jungle: 17,3 -> 17,8 fps. `X64C_SIN_LIMPIAS=1` lo quita; `X64C_COMPRUEBA_LIMPIAS=1` avisa en el registro si una llamada limpia pasa por el runtime o cambia un conservado.
+- Lección (17-12): el GC usa la vida de los registros del JIT, que puede ser más amplia que la de nuestro análisis (this hasta el final...). Con llamadas limpias, en las que sí pueden llegar al GC se guardan también los conservados modificados desde el último guardado (`sucios_cs`); sin eso el GC leía una raíz basura (0x1CAFF) al cargar jungle.
+- Probado y descartado por ahora: partir los xmm en redes (`X64C_PARTIR=1`): mixto (`469060` +3,6 %, `664B90` -13 %); los registros de frontera (x0) siguen mezclando tipos.
+- Fusión de comparaciones float y cargas de punteros en 32 bits (17-12): jungle 17,8 -> 17,9 fps (+1 %, en el borde de lo medible; espera del hilo principal 2172 -> 2108 ms por 10 s).
+  - `ucomiss`/`comiss`/`ucomisd`/`comisd` + salto/setcc/cmov como comparación de C con la misma respuesta ante NaN (tabla comprobada con NaN, ±0 e infinitos). ARM: `469060` -2,8 %, `4605D0` -6,5 %, `664B90` -11 %. `X64C_SIN_FUSION_F=1` lo quita.
+  - `MP()`: carga de 64 bits cuyo valor llega a usarse como base de un acceso (análisis `punteros`): en la Vita se lee en 32 bits (los altos son 0). Solo -3 % en `449AB0` y casi nada en lo demás (la fusión de `cmp` ya se llevó la mayor parte de las 10 % del experimento a mano). `X64C_SIN_PUNTEROS=1` lo quita. En el arnés `MP` es `M64`; con `X64_COMPRUEBA_PUNTEROS=1` al compilar el arnés avisa de cargas que no son 0 ni memoria reservada: 90 s de jungle sin avisos.
+  - `ZP()` (registro sabido puntero tras llamadas, lea, add...): mixto (`4605D0` -1 %, `9B3A50` +2 %): apagado; `X64C_ZP=cfed` lo enciende.
+- Lo que más pesa ahora en `469060`: ~1700 de sus ~2900 instrucciones ARM son ldr/str; los xmm `x0`/`x6` viven en memoria como X128 (el prólogo guarda `xmm6` entero, `x6=x0` los une, y en cada llamada se copian los 16 bytes de `g_x[0]`).
+- xmm con su tipo (17-12): lo que forzaba X128 en `469060` eran ceros de structs (`xorps x,x` + `movdqu [rsp+X],x`) y copias de 16 bytes por un xmm, que unian todo el registro.
+  - `xmm_conductos`: el almacen de un xmm que se sabe 0 guarda la constante; la carga de 128 bits cuyo valor solo se guarda entero va por una variable aparte `xtN` (NEON `vld1q`/`vst1q` sin alinear en ARM: `XT16`/`XT_LD`/`XT_ST`). Que el valor esta muerto despues se prueba recorriendo el grafo: se redefine, llega a una llamada directa que no conserva xmm0-5 o a un ret.
+  - Supuestos de la ABI de Windows x64 (codigo del JIT): los argumentos xmm son float/double sueltos (movss/movsd, nunca carga de 128 bits); lo que vuelve en xmm0 sale de una operacion escalar (16 bytes vuelven por el bufer de rcx); una llamada normal machaca xmm0-5. Excepciones: `TRANSP` (columna T de .args, 18389 funciones que no tocan ningun xmm, p. ej. las barreras de escritura: tras llamarlas `x0` no se relee de `g_x[0]`) y `GUARDA_X` (columna S, 45 funciones del runtime que guardan xmm0-5 enteros: no se aceptan).
+  - ARM: `469060` -16 %, `447FB0` -13 %, `4605D0` -14 %, `664B90` -24 %, `9B3A50` -5 %. PC: 100 s de jungle sin excepciones e imagen normal.
+  - Vita: 17,7 fps en dos pasadas (la anterior, 17,9 en una): sin ganancia visible. El hilo de fisica duerme ~170 ms mas por 10 s (5611 -> 5785 ms), pero el principal sigue esperandolo ~2,1 s por 10 s: la fisica no es el camino critico entero. El fotograma son ~56 ms, ~12 de espera y ~45 de trabajo del propio hilo principal.
+  - `X64C_SIN_CONDUCTOS=1` y `X64C_SIN_TRANSP=1` lo quitan; `X64C_XK=<rva>` escribe que usos dan a cada xmm su tipo y por que un conducto no se acepta.
+- Ojo al medir: la escena de jungle cambia entre pasadas (63-73 dibujos, 6700-8100 vertices con la misma version): diferencias de 0,2 fps son ruido.
+- Siguiente: muestrear de nuevo el hilo principal con esta version (ahi estan los ~45 ms) antes de seguir con la fisica.
+
+## 17-12-2026, tarde: huecos de Vector2 y constantes sin strb (.62, 444 MHz, jungle sin sonido)
+- Muestreo del hilo principal (`work/full_muestra5`, `CARRION_MUESTRA=0:90`): 20,5 % esperando en `WaitForMultipleObjectsEx` (rva 0x74524, al hilo de física); ~8 % llamadas a GL (stubs C3xxxx); el resto repartido, con la física de la criatura arriba (`450530` DistanceJoint 6 %, `4439F0` 5 %, SinglePointBody...).
+- `huecos` (x64c.py) ampliado: bases `lea R,[rsp+X]` seguidas dentro del bloque (`[R+k]` es el hueco; otro uso de R = escape; `X64C_HUECOS_LEA=0` lo quita), parejas de 8 bytes (dos de 32 + copia de 64, como Vector2) si tienen algún acceso float (el JIT no hace cuentas float sobre huecos con referencias), zona de salida calculada por región, y comprobación de que cada acceso se sustituyó. `X64C_HK=<rva>` dice por qué cada hueco queda en memoria. Huecos en variables: 10 297 -> 35 519 accesos. ARM: `450530` 377 -> 191 instr., `452F60` 764 -> 395.
+- `x64rt.h`: M8..M64 como escalares `aligned(1)` en vez de struct packed (GCC 15 partía en `strb` cada constante guardada). Código total 71,2 -> 69,5 MB.
+- PC: jungle 100 s, 0 excepciones, 40 GC, imagen normal. **Vita: 17,7 -> 19,6 fps** (registro_182302), 0 excepciones en 200 s.
+- Sin commit. `work/full_hojas6` es la versión actual; `work/vita/normal_0955/` la anterior.
+- Ghidra 12.2 disponible (escritorio del usuario; `analyzeHeadless`), anotado en _VitaComun.
+- Siguiente: muestrear otra vez; mirar `468690`/`469060` (derrames de GCC alrededor de llamadas) y `449AB0` (huecos de 64 bits enteros).

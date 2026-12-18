@@ -140,9 +140,12 @@ xfn x64_dispatch_native(uint64_t a) {
 struct x64_hilo *volatile x64_muestra_h; volatile uint32_t x64_rva_actual;
 #define NMU 65536
 static uint32_t g_mu_rva[NMU], g_mu_n[NMU], g_mu_tot;
+static int g_mu_fijo = -1, g_mu_espera;   /* CARRION_MUESTRA=h:s -> solo el hilo h, empezando a los s segundos */
 static int muestreador(SceSize n_, void *a_) {
     (void)n_; (void)a_;
-    int obj = 0;   /* hilo vigilado: rota por los hilos del juego cada 20 s (el 0 es el principal) */
+    int obj = 0;   /* hilo vigilado: rota por los hilos del juego cada 20 s (el 0 es el principal), salvo hilo fijo */
+    if (g_mu_espera > 0) { sceKernelDelayThread((SceUInt)g_mu_espera * 1000000u); g_mu_tot = 0; memset(g_mu_n, 0, sizeof g_mu_n); memset(g_mu_rva, 0, sizeof g_mu_rva); }
+    if (g_mu_fijo >= 0 && g_mu_fijo < g_nhilos) { obj = g_mu_fijo; x64_rva_actual = 0; x64_muestra_h = &g_hilos[obj].t->h; }
     for (uint64_t k = 1;; k++) {
         sceKernelDelayThread(1000); uint32_t r = x64_rva_actual; g_mu_tot++;
         uint32_t h = (r * 2654435761u) >> 16; while (g_mu_rva[h] && g_mu_rva[h] != r) h = (h + 1) & (NMU - 1);
@@ -153,7 +156,7 @@ static int muestreador(SceSize n_, void *a_) {
                 l += snprintf(b + l, sizeof b - l, " %X:%.1f", g_mu_rva[m], g_mu_n[m] * 100.0 / g_mu_tot); g_mu_n[m] = 0; if (j % 10 == 9) { bench_log("   %s\n", b); l = 0; } }
             if (l) bench_log("   %s\n", b);
             memset(g_mu_rva, 0, sizeof g_mu_rva); memset(g_mu_n, 0, sizeof g_mu_n); g_mu_tot = 0;
-            int nh = g_nhilos < 64 ? g_nhilos : 64; obj = nh ? (obj + 1) % nh : 0; x64_rva_actual = 0; x64_muestra_h = &g_hilos[obj].t->h;
+            if (g_mu_fijo < 0) { int nh = g_nhilos < 64 ? g_nhilos : 64; obj = nh ? (obj + 1) % nh : 0; x64_rva_actual = 0; x64_muestra_h = &g_hilos[obj].t->h; }
         }
     }
     return 0;
@@ -240,7 +243,7 @@ static void principal(void *p) {
     uint32_t td = M32(g_img + g_dd + 72);
     if (M32(g_img + g_dd + 76)) { uint64_t t = g_img + td; tls_tmpl = (uint8_t *)HP(M64(t)); tls_raw = (size_t)(M64(t + 8) - M64(t)); tls_zero = M32(t + 32); M32(M64(t + 16)) = 0; tls_cbs = M64(t + 24); }
     struct hilo *t = hilo_mio(1); run_tls_callbacks(t, 1);
-    if (os_entorno("CARRION_MUESTRA", b, sizeof b) > 0) { x64_muestra_h = &t->h; SceUID m = sceKernelCreateThread("muestreo", muestreador, 64, 16 << 10, 0, 0x40000, NULL); if (m >= 0) sceKernelStartThread(m, 0, NULL); bench_log("[muestra] muestreador en el nucleo 2: 0x%X\n", m); }
+    if (os_entorno("CARRION_MUESTRA", b, sizeof b) > 0) { char *dp = strchr(b, ':'); if (dp) { g_mu_fijo = atoi(b); g_mu_espera = atoi(dp + 1); } x64_muestra_h = &t->h; SceUID m = sceKernelCreateThread("muestreo", muestreador, 64, 16 << 10, 0, 0x40000, NULL); if (m >= 0) sceKernelStartThread(m, 0, NULL); bench_log("[muestra] muestreador en el nucleo 2: 0x%X\n", m); }
     os_hilo_crea_pila(vigia, NULL, 64 << 10);
     bench_log("[vita] memoria libre %u MiB; entrando en rva 0x%X\n", (unsigned)(os_vita_libre() >> 20), ENTRADA);
     GSP rsp = (((GSP)(uintptr_t)t->pila + t->npila - 0x200) & ~15u) - 8; M64(rsp) = 0;
@@ -252,6 +255,20 @@ int main(void) {
     if (0) pr_diag_main("main antes de DMR");   /* diagnostico del compilador de shaders: ver docs/CHECKPOINT.md */
     uint32_t antes = os_vita_libre(); int mas = 0;
     for (int mb = 128; mb >= 16; mb /= 2) if (sceAppMgrGrowMemory((unsigned)mb << 20, 1) >= 0) { mas = mb; break; }
+    {   /* relojes: por defecto 444 CPU / 222 bus / 222 GPU / 166 xbar, como el port de Alice (decision del usuario, 16-12).
+           CARRION_RELOJ=cpu[:bus:gpu:xbar] los cambia; CARRION_RELOJ=0 deja los del sistema */
+        char b[48] = "444:222:222:166"; int c = 0, bu = 0, g = 0, x = 0;
+        os_entorno("CARRION_RELOJ", b, sizeof b);
+        if (sscanf(b, "%d:%d:%d:%d", &c, &bu, &g, &x) >= 1 && c) {
+            /* solo sube: si PSVshell u otro ya los tiene mas altos (500 MHz en la .61), se quedan */
+            int r1 = c > scePowerGetArmClockFrequency() ? scePowerSetArmClockFrequency(c) : 0;
+            int r2 = bu > scePowerGetBusClockFrequency() ? scePowerSetBusClockFrequency(bu) : 0;
+            int r3 = g > scePowerGetGpuClockFrequency() ? scePowerSetGpuClockFrequency(g) : 0;
+            int r4 = x > scePowerGetGpuXbarClockFrequency() ? scePowerSetGpuXbarClockFrequency(x) : 0;
+            bench_log("[vita] relojes %s: CPU %d, bus %d, GPU %d, xbar %d MHz (0x%X 0x%X 0x%X 0x%X)\n", b,
+                      scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(), scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency(), r1, r2, r3, r4);
+        }
+    }
     bench_log("[vita] CPU %d MHz; RAM libre %u MiB, DMR +%d -> %u MiB\n", scePowerGetArmClockFrequency(), (unsigned)(antes >> 20), mas, (unsigned)(os_vita_libre() >> 20));
     if (!os_hilo_crea_pila(principal, NULL, 4u << 20)) { bench_log("[fin]\n"); return 1; }
     for (;;) sceKernelDelayThread(1000000);

@@ -105,3 +105,19 @@ void os_azar(void *b, uint32_t n) {
 void os_fin(int codigo) { fflush(NULL); ExitProcess((UINT)codigo); }
 void *os_dl_abre(const char *nombre) { WCHAR w[1024]; return LoadLibraryW(ancho(nombre, w)); }
 void *os_dl_busca(void *m, const char *nombre) { return (void *)GetProcAddress((HMODULE)m, nombre); }
+
+#if defined(X64_PTR64) && defined(X64_COMPRUEBA_PUNTEROS)
+#include <stdint.h>
+void bench_log(const char *fmt, ...);
+__attribute__((noinline)) uint64_t x64_mp_pc(uint64_t a) {   /* carga que x64c.py estrecha en la Vita: debe ser 0 o un puntero */
+    static volatile uint64_t vistos[512]; static volatile LONG n;
+    uint64_t v = *(uint64_t *)(uintptr_t)a;
+    if (v == 0) return v;
+    uint64_t z = v >> 20; volatile uint64_t *c = &vistos[(z ^ (z >> 9)) & 511];
+    if (*c == z) return v;
+    MEMORY_BASIC_INFORMATION mi;
+    if (VirtualQuery((void *)(uintptr_t)v, &mi, sizeof mi) && mi.State == MEM_COMMIT) { *c = z; return v; }
+    if (InterlockedIncrement(&n) <= 60) bench_log("[punteros] carga de 0x%llX en %p no es puntero (dir 0x%llX)\n", (unsigned long long)v, __builtin_return_address(0), (unsigned long long)a);
+    return v;
+}
+#endif
