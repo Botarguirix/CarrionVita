@@ -310,6 +310,11 @@ class Fn:
     def emit_call(self, target_expr, direct_rva, ins):
         c = self._emit_call(target_expr, direct_rva, ins)
         if direct_rva is not None and direct_rva in TRANSP: c = c.replace("@XIN@", "")   # xmm0 sigue igual tras la llamada
+        be = base_estatica(self.pe, direct_rva) if direct_rva is not None and self.b >= self.pe.managed_start() and not NO_BASES else None
+        if be:
+            # base de estaticos de una clase ya construida: el camino rapido del ayudante sin llamarlo (sin GC ni xmm)
+            self.used.update(["rax", "rcx"])
+            c = "if(M32(g_img+0x%Xu)==1u){@CSPILLB@ rax=(uint64_t)(g_img+0x%Xu); rcx=(uint64_t)(g_img+0x%Xu);} else {%s}" % (be[1] + 8, be[0], be[1], c)
         return c
 
     def _emit_call(self, target_expr, direct_rva, ins):
@@ -504,6 +509,10 @@ class Fn:
             if "@CCHECK" in c:
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 c = re.sub(r"@CCHECK([0-9A-F]+)@", lambda m: " ".join("if(g_cs[%d]!=%s) x64_limpia_mal(H,0x%su,0x%X);" % (CALLEE.index(r), r, m.group(1), 0x100 + CALLEE.index(r)) for r in lv), c)
+            if "@CSPILLB@" in c:
+                # camino rapido de base_estatica: con llamadas limpias en la funcion hay que dejar g_cs al dia como en @CSPILL@
+                lv = [r for r in CALLEE if r in self.used and (live_out[k_] | suc[k_]) >> RIDX[r] & 1] if suc is not None else []
+                c = c.replace("@CSPILLB@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
             if "@CSPILL@" in c and suc is not None:
                 # con llamadas limpias en la funcion, g_cs no se refresca en ellas: aqui se guardan tambien los conservados
                 # modificados desde el ultimo guardado (el GC puede darlos por vivos aunque nuestro analisis no: this...)
@@ -2282,6 +2291,24 @@ INTRINSECOS = {
     # MathF.Min: y>x o x NaN -> x; distintos (o y NaN) -> y; iguales -> x si x es negativo, si no y
     "min": (_MIN_OPS, "if (y > x || x != x) r = x; else if (x != y) r = y; else r = ((int32_t)BITS32(x) < 0) ? x : y;"),
 }
+
+NO_BASES = bool(os.environ.get("X64C_SIN_BASES"))
+_BASES = {}
+def base_estatica(pe, b):
+    """Ayudante de base de estaticos (lea rax,[X]; lea rcx,[Y]; cmp dword [rcx+8],1; jne; ret; mov rdx,rax; jmp cctor):
+    (X, Y) en rva, o None. Por sus 29 bytes exactos."""
+    if b in _BASES: return _BASES[b]
+    r = None
+    o = pe.off(b)
+    if o is not None:
+        d = pe.d[o:o + 29]
+        if (len(d) == 29 and d[0:3] == b"\x48\x8d\x05" and d[7:10] == b"\x48\x8d\x0d" and d[14:24] == b"\x83\x79\x08\x01\x75\x01\xc3\x48\x8b\xd0"
+                and d[24] == 0xE9):
+            x = b + 7 + int.from_bytes(d[3:7], "little", signed=True)
+            y = b + 14 + int.from_bytes(d[10:14], "little", signed=True)
+            r = (x, y)
+    _BASES[b] = r
+    return r
 
 def intrinseco(fn):
     """Cuerpo C de la funcion si es un intrinseco reconocido (por su codigo entero, saltos relativos al inicio), o None."""
