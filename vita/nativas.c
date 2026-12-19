@@ -96,6 +96,8 @@ static void gl_arranca(void) {
     if (g_gl) return;
     g_gl = 1; uint64_t t = ahora(); char b[16]; g_glchk = os_entorno("CARRION_GLCHK", b, sizeof b) > 0; int ram = os_entorno("CARRION_GLRAM", b, sizeof b) > 0 ? atoi(b) : 12, vram = os_entorno("CARRION_GLVRAM", b, sizeof b) > 0 ? atoi(b) : 106;
     bench_log("[memoria] antes de vitaGL: %u MiB libres\n", (unsigned)(os_vita_libre() >> 20));
+    { int r = os_entorno("CARRION_SHADER_RAPIDO", b, sizeof b) > 0 ? atoi(b) : 1;   /* 1 (por defecto): media precision donde se pueda (los shaders piden mediump; lab 25,8 -> 28,5 fps, imagen igual); 0: como vitaGL; 2: ademas optimizacion insegura */
+      if (r) { vglSetupRuntimeShaderCompiler(r >= 2 ? SHARK_OPT_UNSAFE : SHARK_OPT_FAST, GL_TRUE, GL_TRUE, GL_TRUE); bench_log("[gl] shaders: precision rapida%s\n", r >= 2 ? " y optimizacion insegura" : ""); } }
     vglSetupRenderTargetScenesNum(2, 4); vglSetCircularPoolSize(8u << 20); vglSetParamBufferSize(6u << 20); vglUseTripleBuffering(GL_FALSE);
     vglInitWithCustomSizes(0, ANCHO, ALTO, ram << 20, vram << 20, 0, 0, SCE_GXM_MULTISAMPLE_NONE); vglWaitVblankStart(GL_FALSE);
     bench_log("[gl] vitaGL en marcha en %u ms; VRAM libre %u KiB, RAM propia libre %u KiB; sistema %u MiB\n", (unsigned)((ahora() - t) / 1000), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(os_vita_libre() >> 20));
@@ -105,9 +107,12 @@ static void gl_arranca(void) {
 static int g_shark; static char g_shlog[512];
 static void shark_dice(const char *m, shark_log_level n, int l) { if (n >= SHARK_LOG_ERROR) bench_log("[shader] linea %d: %s\n", l, m); }
 static uint32_t huella(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+static int volcar_sh(void) { static int v = -1; if (v < 0) { char b[8]; v = os_entorno("CARRION_SHADER_VOLCAR", b, sizeof b) > 0; } return v; }
 static void shader_compila(GLuint h, const char *glsl) {
     int vert = g_tipo[h & 511] == GL_VERTEX_SHADER; char *cg = getenv("CARRION_SHADER_CG") ? shader_a_cg(glsl, vert) : strdup(glsl), ruta[96];   /* vitaGL traduce el GLSL; nuestro Cg compila pero rompe glLinkProgram (15-12) */ if (!cg) return;
     uint32_t k = huella(cg), n = 0; void *bin = NULL; snprintf(ruta, sizeof ruta, RAIZ "/shaders/%08X.gxp", (unsigned)k);
+    if (volcar_sh()) { bench_log("[fuente] shader %u (%s) huella %08X\n", (unsigned)h, vert ? "vertices" : "pixeles", (unsigned)k);
+        for (const char *q = cg; *q;) { size_t m = strcspn(q, "\n"); bench_log("[fuente] | %.*s\n", (int)(m > 300 ? 300 : m), q); q += m + (q[m] != 0); } }
     SceUID f = sceIoOpen(ruta, SCE_O_RDONLY, 0); if (f >= 0) { n = (uint32_t)sceIoLseek32(f, 0, SCE_SEEK_END); sceIoLseek32(f, 0, SCE_SEEK_SET); bin = malloc(n); if (bin) sceIoRead(f, bin, n); sceIoClose(f); }
     if (!bin) {
         /* por vitaGL: llamar a vitashark directamente da siempre "fatal internal error" (.61 y .48, 15-12); glCompileShader si compila */
@@ -198,6 +203,24 @@ N(g_GenTextures) { glGenTextures((GLsizei)rcx, P(rdx)); glchk("glGenTextures", r
    virtual se le enganchan su textura y su profundidad. */
 #define NVFB 512
 static struct { uint8_t usado; GLuint tex, rb; } g_vfb[NVFB];
+/* CARRION_TRAZA_GL=<fotograma>: tres fotogramas desde ese, cada pasada (destino) con sus dibujos y su tiempo de GPU (glFinish al
+   cambiar de destino: la CPU espera a que la GPU acabe, asi que esos fotogramas van mas lentos; solo para medir) */
+static int g_traza, g_traza_fot = -1; static uint64_t g_traza_t; static unsigned g_traza_d, g_traza_v;
+static char g_tz[24576]; static unsigned g_tzn;   /* la traza se guarda y se escribe al acabar: escribir el registro en medio del fotograma lo falsea */
+#define TZ(...) do { if (g_tzn < sizeof g_tz - 200) g_tzn += (unsigned)snprintf(g_tz + g_tzn, sizeof g_tz - g_tzn, __VA_ARGS__); } while (0)
+static void traza_fin(const char *por) {
+    glFinish(); uint64_t t = ahora();
+    if (g_traza_d || por[0] == 's') TZ("[traza]   %u dibujos, %u vertices: GPU %.2f ms (%s)\n", g_traza_d, g_traza_v, (t - g_traza_t) / 1000.0, por);
+    g_traza_t = ahora(); g_traza_d = g_traza_v = 0;
+}
+static void traza_destino(int v) {
+    GLuint t = v ? g_vfb[v].tex : 0; traza_fin("cambio");
+    TZ("[traza] destino %d textura %u %ux%u\n", v, (unsigned)t, t < 8192 ? g_texw[t] : 0, t < 8192 ? g_texh[t] : 0);
+}
+static void traza_dibujo(const char *q, unsigned n) {
+    g_traza_d++; g_traza_v += n; uint32_t t0 = g_ce_tex[0];
+    TZ("[traza]     %s %u prog %u mezcla %d tex0 %u %ux%u\n", q, n, (unsigned)g_ce_prog, g_ce_on[0] == 1, (unsigned)t0, t0 < 8192 ? g_texw[t0] : 0, t0 < 8192 ? g_texh[t0] : 0);
+}
 static struct { GLuint fb, tex, rb; uint16_t w, h; } g_rfb[40]; static int g_nrfb;
 static void vfb_real(void) {
     if (!g_vcur) return; GLuint t = g_vfb[g_vcur].tex, rb = g_vfb[g_vcur].rb; if (!t) return;
@@ -221,7 +244,7 @@ N(g_GenRenderbuffers) { glGenRenderbuffers((GLsizei)rcx, P(rdx)); glchk("glGenRe
 N(g_DeleteRenderbuffers) { glDeleteRenderbuffers((GLsizei)rcx, P(rdx)); glchk("glDeleteRenderbuffers", rcx, rdx, r8); return 0; }
 N(g_GenBuffers) { glGenBuffers((GLsizei)rcx, P(rdx)); glchk("glGenBuffers", rcx, rdx, r8); return 0; }
 N(g_DeleteBuffers) { glDeleteBuffers((GLsizei)rcx, P(rdx)); glchk("glDeleteBuffers", rcx, rdx, r8); return 0; }
-N(g_BindFramebuffer) { g_vcur = (uint32_t)rdx < NVFB ? (int)rdx : 0; if (!g_vcur) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_rcur = -1; } else vfb_real(); glchk("glBindFramebuffer", rcx, rdx, r8); return 0; }
+N(g_BindFramebuffer) { if (g_traza) traza_destino((uint32_t)rdx < NVFB ? (int)rdx : 0); g_vcur = (uint32_t)rdx < NVFB ? (int)rdx : 0; if (!g_vcur) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_rcur = -1; } else vfb_real(); glchk("glBindFramebuffer", rcx, rdx, r8); return 0; }
 N(g_BindRenderbuffer) { glBindRenderbuffer((GLenum)rcx, (GLuint)rdx); glchk("glBindRenderbuffer", rcx, rdx, r8); return 0; }
 N(g_BindBuffer) { glBindBuffer((GLenum)rcx, (GLuint)rdx); glchk("glBindBuffer", rcx, rdx, r8); return 0; }
 N(g_BufferData) { glBufferData((GLenum)rcx, (GLsizei)rdx, P(r8), (GLenum)r9); fallo_gl("glBufferData"); glchk("glBufferData", rcx, rdx, r8); return 0; }
@@ -261,7 +284,7 @@ N(g_GetError) { return glGetError(); }
 N(g_PixelStorei) { if (((uint32_t)rcx == GL_UNPACK_ALIGNMENT || (uint32_t)rcx == GL_PACK_ALIGNMENT) && (uint32_t)rdx == 4) return 0;   /* 4 es lo de siempre; vitaGL no admite el parametro */
     glPixelStorei((GLenum)rcx, (GLint)rdx); glchk("glPixelStorei", rcx, rdx, r8); return 0; }
 N(g_CreateProgram) { return glCreateProgram(); }
-N(g_AttachShader) { glAttachShader((GLuint)rcx, (GLuint)rdx); glchk("glAttachShader", rcx, rdx, r8); return 0; }
+N(g_AttachShader) { if (volcar_sh()) bench_log("[fuente] programa %u lleva el shader %u\n", (unsigned)rcx, (unsigned)rdx); glAttachShader((GLuint)rcx, (GLuint)rdx); glchk("glAttachShader", rcx, rdx, r8); return 0; }
 N(g_DeleteShader) { glDeleteShader((GLuint)rcx); glchk("glDeleteShader", rcx, rdx, r8); return 0; }
 N(g_DeleteProgram) { g_ce_prog = 0xFFFFFFFFu; glDeleteProgram((GLuint)rcx); glchk("glDeleteProgram", rcx, rdx, r8); return 0; }
 N(g_GetProgramiv) { GLint v = 0; glGetProgramiv((GLuint)rcx, (GLenum)rdx, &v); M32(r8) = (uint32_t)v; glchk("glGetProgramiv", rcx, rdx, r8); return 0; }
@@ -273,8 +296,8 @@ N(g_DisableVertexAttribArray) { glDisableVertexAttribArray((GLuint)rcx); glchk("
 N(g_VertexAttribPointer) { glVertexAttribPointer((GLuint)rcx, (GLint)rdx, (GLenum)r8, r9 & 1, (GLsizei)PILA(4), P(PILA(5))); glchk("glVertexAttribPointer", rcx, rdx, r8); return 0; }
 N(g_VertexAttribDivisor) { if (rdx) glVertexAttribDivisor((GLuint)rcx, (GLuint)rdx); glchk("glVertexAttribDivisor", rcx, rdx, r8); return 0; }
 static unsigned g_dibujos, g_vertices;
-N(g_DrawArrays) { g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); if (g_glchk) fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
-N(g_DrawElements) { g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); if (g_glchk) fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
+N(g_DrawArrays) { if (g_traza) traza_dibujo("arrays", (unsigned)r8); g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); if (g_glchk) fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
+N(g_DrawElements) { if (g_traza) traza_dibujo("elementos", (unsigned)rdx); g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); if (g_glchk) fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
 N(g_DrawBuffers) { if ((uint32_t)rcx > 1) { static int n; if (!n++) bench_log("[gl] pide %d destinos a la vez: solo se dibuja en el primero\n", (int)rcx); } return 0; }
 N(g_ReadPixels) { glReadPixels((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9, (GLenum)PILA(4), (GLenum)PILA(5), P(PILA(6))); glchk("glReadPixels", rcx, rdx, r8); return 0; }
 N(g_BlitFramebuffer) { glBlitFramebuffer((GLint)rcx, (GLint)rdx, (GLint)r8, (GLint)r9, (GLint)PILA(4), (GLint)PILA(5), (GLint)PILA(6), (GLint)PILA(7), (GLbitfield)PILA(8), (GLenum)PILA(9)); glchk("glBlitFramebuffer", rcx, rdx, r8); return 0; }
@@ -283,7 +306,11 @@ N(g_GenerateMipmap) { glGenerateMipmap((GLenum)rcx); glchk("glGenerateMipmap", r
 N(s_presenta) {
     static uint64_t t0, peor, ult, enswap; static unsigned n, tot; static int avisado; uint64_t t = ahora();
     if (!avisado) { avisado = 1; bench_log("[hito] primer fotograma a los %u ms\n", (unsigned)(t / 1000)); }
-    vglSwapBuffers(GL_FALSE); uint64_t f = ahora(); enswap += f - t; if (ult && f - ult > peor) peor = f - ult;
+    if (g_traza) traza_fin("salida, antes del intercambio");
+    vglSwapBuffers(GL_FALSE); uint64_t f = ahora();
+    { static int ini; if (!ini) { char b[16]; ini = 1; if (os_entorno("CARRION_TRAZA_GL", b, sizeof b) > 0) g_traza_fot = atoi(b); }
+      if (g_traza_fot >= 0 && tot + 1 >= (unsigned)g_traza_fot && tot + 1 < (unsigned)g_traza_fot + 3) { glFinish(); g_traza = 1; g_traza_t = ahora(); g_traza_d = g_traza_v = 0; TZ("[traza] ---- fotograma %u ----\n", tot + 1); }
+      else { if (g_traza) { for (char *q = g_tz; *q;) { char *e = strchr(q, '\n'); if (!e) break; *e = 0; bench_log("%s\n", q); q = e + 1; } g_tzn = 0; g_tz[0] = 0; } g_traza = 0; } } enswap += f - t; if (ult && f - ult > peor) peor = f - ult;
     if (ult && f - ult > 300000) bench_log("[tiron] fotograma de %.0f ms a los %.1f s\n", (f - ult) / 1000.0, f / 1e6);
     ult = f; n++; tot++;
     if (!t0) { t0 = f; n = 0; }

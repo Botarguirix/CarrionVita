@@ -246,3 +246,17 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - **Paseo en la Vita:** `CARRION_PASEO=<s>` (vita/nativas.c), como el del arnes pero con el stick izquierdo y pulsos de R. `[tiron]` registra cada fotograma de mas de 300 ms.
 - **Saltos entre salas:** cada cambio de sala el juego pide `GC.Collect()` completo y bloqueante (RhCollect `8DD430` desde `0x3F629A`): **1,97 s** en la Vita con ~200 MiB vivos (lo que FASE3B llamo "730 M instrucciones de f_64830": es el marcado del GC). `tools/manual/m8DD430.c`: `CARRION_GCLOG=1` lo registra; `CARRION_GC_SALA` (1 por defecto) lo hace solo de la generacion 1: **7-28 ms**, tiron total ~0,3 s (el resto es el juego rehaciendo sus render targets). Memoria estable 7 min. `CARRION_GC_SALA=0` = como el juego.
 - Queda: los `Collect` completos desde `0x3D9C56` (de dos en dos, ~4 s, en cargas de zona grandes junto a tirones de 12-30 s) y esas cargas de zona; el `GC.Collect(2)` de `0x363038` al terminar de cargar el nivel.
+
+## 19-12-2026 (3): GPU — precision rapida en los shaders (+10-15 % en los niveles limitados por la GPU)
+- **Traza de fotograma GL** (`CARRION_TRAZA_GL=<fotograma>`, vita/nativas.c): tres fotogramas; cada pasada (destino), sus dibujos (programa, mezcla, textura) y su tiempo de GPU con `glFinish` al cambiar de destino (se guarda en memoria y se escribe al final; escribir en medio lo falseaba). Lab: **16 pasadas por fotograma**, casi todas de 705x400 con un solo quad: ~4-5,5 ms cada una; una de 176x100 ~1,5 ms (lo que cuesta el propio glFinish). Lo caro es el coste por pixel, no la geometria ni el numero de lecturas (la salida a 960x544 con una lectura: 5,8 ms).
+- `CARRION_SHADER_VOLCAR=1` escribe en el registro la fuente de cada shader y que programa lleva cada uno (los del juego son de MojoShader y ya piden `mediump`).
+- vitaGL compila sin `fastprecision`. `CARRION_SHADER_RAPIDO` (1 por defecto: `vglSetupRuntimeShaderCompiler(SHARK_OPT_FAST, 1, 1, 1)`; 0 = como vitaGL; 2 = ademas Ofast, sin ganancia y con un fotograma de 6 s). Imagen de lab igual (diferencia media 0,19/255, ruido de JPEG).
+  | Nivel | antes | ahora | espera a la GPU por fotograma |
+  |---|---|---|---|
+  | lab | 25,8 | 28,5 | 14 -> 12 ms |
+  | water | 25,3 | 28,1-28,9 | 12,2 -> 8 ms |
+  | nuclear | 25,7 | 28,7-29,6 | 5,9 -> 2,5-3 ms |
+  | overworld | 25,7 | 27,7-28,6 | 13 -> 9,5 ms |
+  | weapons | 25,0 | 25,4 | 0,1 ms (CPU) |
+  | jungle | 21,5 | 21,2-21,5 | 0,1 ms (CPU) |
+- Siguiente en GPU: las pasadas siguen costando 3-4 ms netas cada una con shaders triviales; mirar el formato de los destinos (texturas lineales de vitaGL al leerlas) y la carga/guardado de cada escena (16 por fotograma).
