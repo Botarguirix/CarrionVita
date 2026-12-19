@@ -147,6 +147,12 @@ static uint8_t *g_pag;               /* por pagina: 0 a cero y sin usar, 1 entre
 static size_t g_res, g_res_max, g_ent, g_ent_max; static uint32_t g_vigila;
 #define BASE ((uint64_t)(uintptr_t)g_mem)
 static int en_mem(uint64_t a) { return a - BASE < g_mem_n; }
+/* w32_bloque_previo: el bloque ya lo dio quien cargo el .exe, con la imagen dentro; [fijo_o, +fijo_n) es la parte de la imagen
+   que se queda (reserva permanente) y lo de antes (el codigo x64, que nadie lee) esta sucio de reubicaciones: se pone a cero al
+   entregarlo. Asi el codigo x64 del juego no ocupa RAM aparte del GC. */
+static uint8_t *g_pre; static size_t g_pre_n, g_fijo_o, g_fijo_n;
+void w32_bloque_previo(void *p, size_t n, size_t fijo_o, size_t fijo_n) { g_pre = p; g_pre_n = n; g_fijo_o = fijo_o; g_fijo_n = fijo_n; }
+static int es_fijo(uint64_t a) { return g_pre && a - BASE - g_fijo_o < g_fijo_n; }
 static void entrega(size_t o, size_t n) {
     for (size_t p = o / PAG; p < (o + n + PAG - 1) / PAG; p++) if (g_pag[p] != 1) { if (g_pag[p] == 2) memset(g_mem + p * PAG, 0, PAG); g_pag[p] = 1; g_ent += PAG; }
     if (g_ent > g_ent_max) g_ent_max = g_ent;
@@ -205,7 +211,7 @@ W(VirtualProtect) {
 W(VirtualQuery) {          /* MEMORY_BASIC_INFORMATION (48 bytes): el runtime solo quiere el principio de la pila */
     uint64_t lo = M64(H->teb + 0x10), hi = M64(H->teb + 0x08), b, n, p = rcx & ~(uint64_t)(PAG - 1);
     if (rcx >= lo && rcx < hi) { b = lo; n = hi - lo; }
-    else if (en_mem(rcx)) { size_t g = (size_t)(rcx - BASE) / GRAN; while (g && g_gran[g] == ~0u) g--; b = BASE + g * GRAN; n = (uint64_t)(g_gran[g] ? g_gran[g] : 1) * GRAN; }
+    else if (en_mem(rcx) && !es_fijo(rcx)) { size_t g = (size_t)(rcx - BASE) / GRAN; while (g && g_gran[g] == ~0u) g--; b = BASE + g * GRAN; n = (uint64_t)(g_gran[g] ? g_gran[g] : 1) * GRAN; }
     else if (rcx - g_img < g_img_size) { b = g_img; n = g_img_size; }
     else FALLA(87);
     M64(rdx) = p; M64(rdx + 8) = b; M32(rdx + 16) = 4; M32(rdx + 20) = 0; M64(rdx + 24) = b + n - p; M32(rdx + 32) = 0x1000; M32(rdx + 36) = 4; M32(rdx + 40) = 0x20000; M32(rdx + 44) = 0;
@@ -456,6 +462,12 @@ W(FileTimeToSystemTime) {
     o[4] = s / 3600 % 24; o[5] = s / 60 % 60; o[6] = s % 60; o[7] = t % 1000; return 1;
 }
 W(GetTimeZoneInformation) { memset(P(rcx), 0, 172); M32(rcx) = (uint32_t)os_desfase_min(); return 0; }
+W(GetDynamicTimeZoneInformation) { memset(P(rcx), 0, 432); M32(rcx) = (uint32_t)os_desfase_min(); return 0; }   /* TIME_ZONE_INFORMATION + nombre de clave + 1: sin horario de verano */
+/* registro de Windows: no hay; .NET lo lee para las zonas horarias y sigue sin el (hora local = la de GetTimeZoneInformation) */
+W(RegOpenKeyExW) { uint64_t ph = ARG(5); if (ph) M64(ph) = 0; return 2; }   /* ERROR_FILE_NOT_FOUND */
+W(RegCloseKey) { return 0; }
+W(RegQueryValueExW) { return 2; }
+W(RegEnumKeyExW) { return 259; }   /* ERROR_NO_MORE_ITEMS */
 
 /* ---------------- archivos ---------------- */
 static struct obj *g_std[3];
@@ -733,7 +745,7 @@ static const struct { const char *nom; xfn fn; } TAB[] = {
     F(EnterCriticalSection), F(LeaveCriticalSection), F(SleepConditionVariableCS), F(WakeAllConditionVariable), F(WakeConditionVariable), F(InitializeConditionVariable), F(InitializeSListHead),
     F(CreateThread), F(ResumeThread), F(SuspendThread), F(GetThreadContext), F(SetThreadPriority), F(GetThreadPriority), F(GetCurrentThread), F(GetCurrentThreadId), F(GetCurrentProcess), F(GetCurrentProcessId),
     NO(GetCurrentProcessorNumber), F(SwitchToThread), F(Sleep), G(SleepEx, Sleep),
-    F(QueryPerformanceCounter), F(QueryPerformanceFrequency), F(GetTickCount), F(GetTickCount64), F(GetSystemTimeAsFileTime), G(GetSystemTimePreciseAsFileTime, GetSystemTimeAsFileTime), F(FileTimeToSystemTime), F(GetTimeZoneInformation),
+    F(QueryPerformanceCounter), F(QueryPerformanceFrequency), F(GetTickCount), F(GetTickCount64), F(GetSystemTimeAsFileTime), G(GetSystemTimePreciseAsFileTime, GetSystemTimeAsFileTime), F(FileTimeToSystemTime), F(GetTimeZoneInformation), F(GetDynamicTimeZoneInformation), F(RegOpenKeyExW), F(RegCloseKey), F(RegQueryValueExW), F(RegEnumKeyExW),
     F(GetStdHandle), SI(SetStdHandle), F(GetFileType), F(CreateFileW), F(ReadFile), F(WriteFile), F(WriteConsoleW), F(SetFilePointerEx), F(SetEndOfFile), F(FlushFileBuffers), F(GetFileSizeEx), F(GetFileInformationByHandleEx), F(GetFileAttributesExW),
     F(DeleteFileW), F(RemoveDirectoryW), F(CreateDirectoryW), F(MoveFileExW), F(GetFullPathNameW), F(SetCurrentDirectoryW), F(GetCurrentDirectoryW), F(SHGetKnownFolderPath),
     F(LoadLibraryExW), G(LoadLibraryW, LoadLibraryExW), F(LoadLibraryA), SI(FreeLibrary), F(GetModuleHandleW), F(GetModuleHandleExW), F(GetModuleFileNameW), F(GetProcAddress), F(GetCommandLineW), F(GetCommandLineA), F(GetStartupInfoW),
@@ -793,10 +805,20 @@ void w32_inicia(const char *exe, const uint16_t *cmdw) {
     os_cerrojo_ini(&g_l); os_cerrojo_ini(&g_mem_l);
     { char b[16]; if (os_entorno("CARRION_CAOS", b, sizeof b) > 0) { g_caos = (uint32_t)atoi(b); bench_log("[capa] caos: 1 de cada %u pasos\n", g_caos); } }
     g_zona = HND(os_zona_muerta((N_ZONA + 64) * 16));
-    g_mem_n = os_bloque_tam(); uint8_t *m = os_bloque(g_mem_n + GRAN);
-    if (!m) { bench_log("[error] sin memoria para el bloque de %llu MiB\n", (unsigned long long)g_mem_n >> 20); bench_fatal(); }
-    g_mem = (uint8_t *)(((uintptr_t)m + GRAN - 1) & ~(uintptr_t)(GRAN - 1));
+    if (g_pre) { g_mem = g_pre; g_mem_n = g_pre_n & ~(size_t)(GRAN - 1); }
+    else {
+        g_mem_n = os_bloque_tam(); uint8_t *m = os_bloque(g_mem_n + GRAN);
+        if (!m) { bench_log("[error] sin memoria para el bloque de %llu MiB\n", (unsigned long long)g_mem_n >> 20); bench_fatal(); }
+        g_mem = (uint8_t *)(((uintptr_t)m + GRAN - 1) & ~(uintptr_t)(GRAN - 1));
+    }
     g_gran = calloc(g_mem_n / GRAN + 1, sizeof *g_gran); g_pag = calloc(g_mem_n / PAG + 1, 1);
+    if (g_pre) {
+        size_t a = g_fijo_o / GRAN, z = (g_fijo_o + g_fijo_n + GRAN - 1) / GRAN;
+        g_gran[a] = (uint32_t)(z - a); for (size_t k = a + 1; k < z; k++) g_gran[k] = ~0u;
+        memset(g_pag, 2, g_fijo_o / PAG);
+        bench_log("[capa] bloque con la imagen dentro: %llu MiB libres para el GC (%llu antes de la imagen)\n",
+                  (unsigned long long)(g_mem_n - (z - a) * GRAN) >> 20, (unsigned long long)g_fijo_o >> 20);
+    }
     for (int i = 0; i < 3; i++) { g_std[i] = nuevo(O_CONSOLA); g_std[i]->senal = 1; }
     size_t k = de_utf8((const uint8_t *)exe, strlen(exe), g_exe, 1023); g_exe[k == (size_t)-1 ? 0 : k] = 0; g_cmdw = cmdw;
     k = a_utf8(cmdw, largo16(cmdw), g_cmda, sizeof g_cmda - 1); g_cmda[k == (size_t)-1 ? 0 : k] = 0;

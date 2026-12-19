@@ -138,6 +138,7 @@ xfn x64_dispatch_native(uint64_t a) {
 /* CARRION_MUESTRA (con el C traducido compilado con -DX64_MUESTRA): un hilo en el nucleo 2 mira ~1000 veces/s en que funcion
    traducida entro por ultima vez el hilo principal; informe cada 30 s de las mas vistas */
 struct x64_hilo *volatile x64_muestra_h; volatile uint32_t x64_rva_actual, x64_mu_pila[256]; volatile int x64_mu_prof;
+int x64_sin_manual;   /* CARRION_SIN_MANUAL: bits de tools/manual que van por la traducida (para comparar en la Vita) */
 static uint32_t g_mu_foco; static uint32_t g_mu_en_foco;   /* CARRION_FOCO=rva hex: reparte las muestras dentro de esa funcion por su hija directa */
 #define NMU 65536
 static uint32_t g_mu_rva[NMU], g_mu_n[NMU], g_mu_tot;
@@ -173,16 +174,28 @@ static int carga_exe(const char *ruta) {
     sceIoRead(f, cab, sizeof cab);
     uint32_t pe = *(uint32_t *)(cab + 0x3C); if (pe > 0x400 || *(uint16_t *)cab != 0x5A4D || *(uint16_t *)(cab + pe + 4) != 0x8664) { bench_log("[error] Carrion.exe no es el esperado (x64)\n"); return -1; }
     uint16_t nsec = *(uint16_t *)(cab + pe + 6), opt = *(uint16_t *)(cab + pe + 20); uint32_t o = pe + 24, tam = *(uint32_t *)(cab + o + 56); uint64_t base; memcpy(&base, cab + o + 24, 8);
-    uint8_t *m = os_bloque(tam + 0x10000); if (!m) return -1;
+    /* la imagen va al principio del bloque del GC: el codigo x64 (.managed) no se lee nunca (el traducido no lo necesita y el
+       desenrollado va por .pdata/.xdata de .rdata), asi que no se carga y su sitio es memoria del GC. CARRION_IMAGEN_APARTE=1: como antes */
+    char e[8]; int aparte = os_entorno("CARRION_IMAGEN_APARTE", e, sizeof e) > 0 && e[0] == '1';
+    size_t tot = aparte ? 0 : os_bloque_tam(); uint32_t h0 = 0, h1 = 0;
+    for (int i = 0; i < nsec && !aparte; i++) { const uint8_t *s = cab + o + opt + 40 * i; if (!memcmp(s, ".managed", 8)) { h0 = *(uint32_t *)(s + 12); h1 = h0 + *(uint32_t *)(s + 8); } }
+    h0 = (h0 + 0xFFFF) & ~0xFFFFu; h1 &= ~0xFFFFu; if (aparte || h1 <= h0 || tot < tam + (16u << 20)) { aparte = 1; tot = 0; }
+    uint8_t *m = os_bloque((aparte ? tam : tot) + 0x10000); if (!m) return -1;
     m = (uint8_t *)(((uintptr_t)m + 0xFFFF) & ~(uintptr_t)0xFFFF); memcpy(m, cab, sizeof cab);
     for (int i = 0; i < nsec; i++) {
         const uint8_t *s = cab + o + opt + 40 * i; uint32_t va = *(uint32_t *)(s + 12), rs = *(uint32_t *)(s + 16), ro = *(uint32_t *)(s + 20);
         if (va + rs > tam + 0x1000) return -1;
+        if (!aparte && !memcmp(s, ".managed", 8)) continue;
         sceIoLseek32(f, ro, SCE_SEEK_SET); if (rs && sceIoRead(f, m + va, rs) != (int)rs) { bench_log("[error] lectura incompleta del .exe\n"); return -1; }
     }
     sceIoClose(f); g_dd = o + 112;
     uint32_t n = x64_reubica(m, tam, base, *(uint32_t *)(cab + g_dd + 40), *(uint32_t *)(cab + g_dd + 44));
     M64(g_img + o + 24) = g_img; ENTRADA = *(uint32_t *)(cab + o + 16);
+    if (!aparte) {
+        uint32_t fin = (tam + 0xFFFF) & ~0xFFFFu; extern void os_bloque_declara(size_t n);
+        w32_bloque_previo(m + h0, tot - h0, h1 - h0, fin - h1); os_bloque_declara(tot - (fin - h1) - h0);
+        bench_log("[vita] codigo x64 sin cargar: %u KiB del bloque del GC\n", (h1 - h0) >> 10);
+    }
     bench_log("[vita] imagen en 0x%08X, %u KiB, %u reubicaciones\n", (unsigned)g_img, tam >> 10, n); return 0;
 }
 /* datos del juego en un .tar (ustar) que sube el usuario: se extrae en juego/ y se aparta. Mucho mas rapido que subir cientos de archivos */
@@ -247,6 +260,7 @@ static void principal(void *p) {
     uint32_t td = M32(g_img + g_dd + 72);
     if (M32(g_img + g_dd + 76)) { uint64_t t = g_img + td; tls_tmpl = (uint8_t *)HP(M64(t)); tls_raw = (size_t)(M64(t + 8) - M64(t)); tls_zero = M32(t + 32); M32(M64(t + 16)) = 0; tls_cbs = M64(t + 24); }
     struct hilo *t = hilo_mio(1); run_tls_callbacks(t, 1);
+    if (os_entorno("CARRION_SIN_MANUAL", b, sizeof b) > 0) x64_sin_manual = (int)strtoul(b, NULL, 0);
     if (os_entorno("CARRION_FOCO", b, sizeof b) > 0) g_mu_foco = strtoul(b, NULL, 16);
     if (os_entorno("CARRION_MUESTRA", b, sizeof b) > 0) { char *dp = strchr(b, ':'); if (dp) { g_mu_fijo = atoi(b); g_mu_espera = atoi(dp + 1); } x64_muestra_h = &t->h; SceUID m = sceKernelCreateThread("muestreo", muestreador, 64, 16 << 10, 0, 0x40000, NULL); if (m >= 0) sceKernelStartThread(m, 0, NULL); bench_log("[muestra] muestreador en el nucleo 2: 0x%X\n", m); }
     os_hilo_crea_pila(vigia, NULL, 64 << 10);

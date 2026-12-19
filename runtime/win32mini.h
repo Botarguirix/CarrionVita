@@ -3,6 +3,7 @@
 #define WIN32MINI_H
 #include "x64rt.h"
 
+void w32_bloque_previo(void *p, size_t n, size_t fijo_o, size_t fijo_n);   /* antes de w32_inicia: bloque del GC con la imagen dentro */
 void w32_inicia(const char *exe_utf8, const uint16_t *cmdw);   /* antes de rellenar las importaciones */
 uint64_t w32_direccion(const char *nombre);       /* direccion (ficticia) de una funcion de la capa; 0 si no la tiene */
 uint64_t w32_direccion_falta(const char *nombre); /* para importaciones sin version propia: al llamarla se anota y devuelve 0 */

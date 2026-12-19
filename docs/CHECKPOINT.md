@@ -223,3 +223,26 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - `450530` (DistanceJoint) y `468D20` (integracion de SinglePointBody) tambien a mano, en el orden exacto de las operaciones float del x86 (sacado del desensamblado; el C de Ghidra reordena). `468D20` no llama a `E6970` (limita la longitud de la velocidad y el original tira el resultado; no escribe fuera de su pila). `manual.py` ya se puede repetir sobre un directorio.
 - PC con comparacion: 7-8 M llamadas de cada una, 0 distintas, quieta y con `CARRION_PASEO=55` (criatura moviendose). La unica excepcion de .NET con paseo sale igual sin las reescrituras (es del juego).
 - **Vita: 21,0-21,3 fps** (registro_220710, 0 excepciones en 190 s, imagen normal). La .62 lleva esta version (`work/vita/carrion_man3.vpk`).
+
+## 19-12-2026: mas niveles en la Vita y _VitaComun sobre tirones (.62, 444 MHz, sin sonido)
+- `_VitaComun` sobre tirones y cargas: la tarjeta es la principal fuente de tirones (una pagina ~130 ms, atascos de 1-2 s); cargar y descodificar en otro nucleo y subir a la GPU ~1 ms por frame, por franjas (`glTexSubImage2D` de 32 KiB; 1 MiB de golpe = 8,5 ms); `sceIoPread` sin lseek; guardados en otro hilo (el autoguardado por sala bloqueaba 1-2 s); precargar todo si cabe.
+- Niveles (`work/niveles.sh`, 180-220 s cada uno, sin moverse), fps estables y tiempo de la linea de carga del juego:
+  | Nivel | fps | Intercambio GL por frame | Carga | Nota |
+  |---|---|---|---|---|
+  | lab | 25,8 | 14,6 ms | 4,6 s | limitado por la GPU (o la espera al intercambio) |
+  | water | 25,3 | 12,2 ms | 3,7 s | idem |
+  | nuclear | 25,7 | 5,9 ms | 8,1 s | |
+  | weapons | 25,0 | 0,5 ms | 7,6 s (18,3 s antes de la capa nueva) | CPU |
+  | jungle | 21,5 | 0,1 ms | 5,8 s | CPU |
+  | overworld | — | — | 23 s | **no cabe**: `OutOfMemoryException` con el bloque del GC lleno (202 de 207 MiB) |
+- Weapons y overworld se cerraban al cargar por funciones de Windows que faltaban en la capa: `GetDynamicTimeZoneInformation` y `RegOpenKeyExW` (las pide `RainSplashes` -> `DateTime.ToBinary` -> zona horaria local). Anadidas a `runtime/win32mini.c` (con `RegCloseKey`, `RegQueryValueExW`, `RegEnumKeyExW`): sin registro, la hora local sale de `GetTimeZoneInformation`. Weapons ya juega.
+- Una vez jungle tardo 171 s en "Tile gen. threads" (normal 6,8 s); repetido con y sin `449AB0` nativa salio 6,8 s las dos veces: no reproducido, vigilar.
+- `449AB0` reescrita a mano (marco del invitado, g_cs y referencias derramadas como el traducido en cada llamada que puede llegar al GC). PC con comparacion: 5 M llamadas, 0 distintas (con paseo, 40 GC). Vita: 21,5 fps igual que traducida (el hilo de fisica no es el camino critico). `CARRION_SIN_MANUAL=1` (bits) manda las reescrituras con interruptor a la traducida para comparar en la Vita.
+- Saltos entre pantallas: dentro de un nivel no hay cargas; las de verdad son al entrar en un nivel (4-8 s) y las zonas de overworld, que no se pueden medir hasta que overworld quepa en memoria. Siguiente: memoria de overworld (bloque del GC, codigo de 70 MB, texturas).
+
+## 19-12-2026 (2): overworld cabe y el salto entre salas baja de 2,4 s a 0,3 s
+- **Memoria:** el codigo x64 de `.managed` (13,7 MiB) no lo lee nadie con nuestra capa (PC: overworld 130 s con `.managed` sin acceso, `CARRION_CAPA=1 CARRION_SIN_MANAGED=1`; con el Windows real si se lee, su RtlVirtualUnwind mira el codigo). En la Vita la imagen va ahora al principio del bloque del GC (`w32_bloque_previo`), `.managed` no se carga y su sitio es del GC: **220 MiB para el GC** (antes 207). `CARRION_IMAGEN_APARTE=1` vuelve a lo de antes.
+- **Overworld en la Vita:** juega a **25,7 fps** quieto (max 211 MiB). Carga 42 s (leer el nivel 7,8, casillas 23,2, objetos 10,6). Con `CARRION_NUCLEOS=3` las capas de fondo van de 8,7 a 4,2 s pero la carga total casi igual (41,4 s).
+- **Paseo en la Vita:** `CARRION_PASEO=<s>` (vita/nativas.c), como el del arnes pero con el stick izquierdo y pulsos de R. `[tiron]` registra cada fotograma de mas de 300 ms.
+- **Saltos entre salas:** cada cambio de sala el juego pide `GC.Collect()` completo y bloqueante (RhCollect `8DD430` desde `0x3F629A`): **1,97 s** en la Vita con ~200 MiB vivos (lo que FASE3B llamo "730 M instrucciones de f_64830": es el marcado del GC). `tools/manual/m8DD430.c`: `CARRION_GCLOG=1` lo registra; `CARRION_GC_SALA` (1 por defecto) lo hace solo de la generacion 1: **7-28 ms**, tiron total ~0,3 s (el resto es el juego rehaciendo sus render targets). Memoria estable 7 min. `CARRION_GC_SALA=0` = como el juego.
+- Queda: los `Collect` completos desde `0x3D9C56` (de dos en dos, ~4 s, en cargas de zona grandes junto a tirones de 12-30 s) y esas cargas de zona; el `GC.Collect(2)` de `0x363038` al terminar de cargar el nivel.

@@ -33,6 +33,7 @@ size_t os_bloque_tam(void) {
     return g_bloque = (size_t)(pide < 16 ? 16 : pide) << 20;
 }
 void os_ejecutable(void *p, size_t n) { (void)p; (void)n; }                   /* los thunks los interpreta el anfitrion */
+void os_bloque_declara(size_t n) { g_bloque = n; }   /* RAM declarada al juego cuando el bloque lleva la imagen dentro */
 uint64_t os_ram_total(void) { return (uint64_t)env_num("CARRION_RAM", (int)(g_bloque >> 20)) << 20; }
 int os_nucleos(void) { return env_num("CARRION_NUCLEOS", 1); }
 

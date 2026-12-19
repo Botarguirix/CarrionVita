@@ -770,6 +770,13 @@ int wmain(int argc, WCHAR **argv) {
     SetEnvironmentVariableA("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");   /* las pruebas no dependen del foco del escritorio */
     SetEnvironmentVariableW(L"SteamAppId", L"953490"); SetEnvironmentVariableW(L"SteamGameId", L"953490");
 
+    /* CARRION_SIN_MANAGED=1: el codigo x64 del juego (.managed) sin acceso, para ver si alguien lo lee (en la Vita no haria falta en RAM) */
+    if (GetEnvironmentVariableA("CARRION_SIN_MANAGED", NULL, 0)) {
+        IMAGE_SECTION_HEADER *sh = IMAGE_FIRST_SECTION(nt); DWORD viejo;
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) if (!memcmp(sh[i].Name, ".managed", 8)) {
+            BOOL ok = VirtualProtect(IMG + sh[i].VirtualAddress, sh[i].Misc.VirtualSize, PAGE_NOACCESS, &viejo);
+            bench_log("[arnes] .managed (rva 0x%lX, %lu KiB) sin acceso: %s\n", sh[i].VirtualAddress, sh[i].Misc.VirtualSize >> 10, ok ? "bien" : "fallo"); }
+    }
     /* tabla de funciones para RtlVirtualUnwind / RtlLookupFunctionEntry sobre direcciones del juego */
     if (!RtlAddFunctionTable((PRUNTIME_FUNCTION)(IMG + dd[3].VirtualAddress), dd[3].Size / 12, g_img))
         bench_log("[aviso] RtlAddFunctionTable fallo\n");

@@ -1,3 +1,4 @@
+#include <math.h>
 /* Funciones nativas que pide el juego, hechas para la Vita: SDL2 (ventana, eventos, mando), OpenGL sobre vitaGL,
  * FMOD mudo (si no hay FMOD de verdad: fmod.c) y steam_api sin Steam. Se buscan por nombre; lo que falta aqui se anota en el registro ([falta]). */
 #include <psp2/ctrl.h>
@@ -51,10 +52,23 @@ N(s_raton_mueve) { g_raton_x = (int)rdx; g_raton_y = (int)r8; return 0; }
 N(s_objeto) { return 0x5D300000; }
 /* SDL_JoystickGetGUID devuelve 16 bytes por el puntero oculto rcx: los de un mando de Xbox 360 por XInput */
 N(s_guid) { static const uint8_t g[16] = {0x78, 0x69, 0x6E, 0x70, 0x75, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; memcpy(P(rcx), g, 16); return rcx; }
+/* CARRION_PASEO=segundo de inicio (desde el primer evento): como el del arnes del PC, objetivos pseudoaleatorios repetibles cada 1,2 s;
+   aqui la criatura va con el stick izquierdo hacia el objetivo (desde el centro de una pantalla de 1920x1080) y R da pulsos de agarrar */
+static void paseo(void) {
+    static int ini; static double desde = -1; static uint64_t t0;
+    if (!ini) { char b[16]; ini = 1; t0 = ahora(); if (os_entorno("CARRION_PASEO", b, sizeof b) > 0) desde = atof(b); }
+    if (desde < 0) return;
+    double sg = (double)(ahora() - t0) / 1e6; if (sg < desde) return;
+    uint32_t k = (uint32_t)((sg - desde) / 1.2), h = (k + 1) * 2654435761u; h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+    int x = 200 + (int)(h % 1520) - 960, y = 150 + (int)((h >> 12) % 780) - 540; float m = sqrtf((float)(x * x + y * y)); if (m < 1) m = 1;
+    g_pad.lx = (uint8_t)(128 + (int)(127 * x / m)); g_pad.ly = (uint8_t)(128 + (int)(127 * y / m));
+    if (k % 3 == 2) g_pad.buttons |= SCE_CTRL_RTRIGGER; else g_pad.buttons &= ~SCE_CTRL_RTRIGGER;
+}
 N(s_evento) {
     uint32_t t = 0, q = 0; sceCtrlPeekBufferPositive(0, &g_pad, 1);
     { static int reg = -1; static uint32_t antes; if (reg < 0) { char b[8]; reg = os_entorno("CARRION_MANDO", b, sizeof b) > 0; }
       if (reg && g_pad.buttons != antes) { bench_log("[mando] botones 0x%X\n", (unsigned)g_pad.buttons); antes = g_pad.buttons; } }
+    paseo();
     if (!g_mando_avisado) { g_mando_avisado = 1; t = 0x605; }                /* JOYDEVICEADDED, indice 0 */
     if (!t) return 0;
     if (rcx) { memset(P(rcx), 0, 56); M32(rcx) = t; M32(rcx + 4) = (uint32_t)(ahora() / 1000); M32(rcx + 8) = q; }
@@ -270,6 +284,7 @@ N(s_presenta) {
     static uint64_t t0, peor, ult, enswap; static unsigned n, tot; static int avisado; uint64_t t = ahora();
     if (!avisado) { avisado = 1; bench_log("[hito] primer fotograma a los %u ms\n", (unsigned)(t / 1000)); }
     vglSwapBuffers(GL_FALSE); uint64_t f = ahora(); enswap += f - t; if (ult && f - ult > peor) peor = f - ult;
+    if (ult && f - ult > 300000) bench_log("[tiron] fotograma de %.0f ms a los %.1f s\n", (f - ult) / 1000.0, f / 1e6);
     ult = f; n++; tot++;
     if (!t0) { t0 = f; n = 0; }
     if (f - t0 >= 5000000) {
