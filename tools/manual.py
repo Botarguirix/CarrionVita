@@ -17,8 +17,10 @@ for raiz, _, fs in os.walk(d):
             pat = re.compile(r"^(uint64_t fa_%s)(\(.*\) \{)$" % rva, re.M)
             if s is None:
                 t = open(p, encoding="utf-8").read()
-                if not any("uint64_t fa_%s(" % r in t for r in pend): break
+                if not any(("uint64_t fa_%s(" % r) in t or ("uint64_t fa_%s_trad(" % r) in t for r in pend): break
                 s = t
+            if re.search(r"^uint64_t fa_%s_trad\(.*\) \{$" % rva, s, re.M):
+                pend.pop(rva); print("manual: fa_%s ya estaba en %s" % (rva, os.path.relpath(p, d))); continue
             if pat.search(s):
                 s = pat.sub(lambda m: m.group(1) + m.group(2)[:-2] + ";\n" + m.group(1) + "_trad" + m.group(2), s, count=1) + "\n/* ---- manual: tools/manual/m%s.c ---- */\n" % rva + pend.pop(rva)
                 print("manual: fa_%s en %s" % (rva, os.path.relpath(p, d)))
