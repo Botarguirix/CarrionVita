@@ -3,21 +3,26 @@
 Decisión del usuario (14-12-2026): **objetivo 30 fps bloqueados, recortando lo necesario**, tras ver en [FASE0.md](FASE0.md) que 60 no es alcanzable.
 Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ estimación.
 
+## Dónde estamos (18-12-2026)
+- Jungle **se juega en la Vita** (.62, 444 MHz, sin sonido) a **21,0–21,3 fps**. Camino: 16,3 (17-12) → 19,6 (intrínsecos, fusiones, llamadas limpias, huecos) → ~20,0 (bases de estáticos en línea) → 21,0–21,3 (física de la criatura reescrita en C nativo).
+- Para 30 fps el fotograma tiene que bajar de ~47 a 33 ms. Reparto del hilo principal: ~19 % esperando al hilo de física (`449AB0` rejilla, `469060`), física de la criatura (era ~20 %, sin volver a medir tras reescribirla), GL ~7 % (fondo y geometría pesan poco), el resto repartido.
+- Estimación: con traductor y reescrituras, ~24–26 fps; los 30 casi seguro necesitarán los recortes autorizados.
+
 ## Qué falta (resumen)
 | Lo puede hacer la IA | Solo el usuario | Abierto |
 |---|---|---|
-| Traductor, runtime, arnés de PC, pruebas en la .62 | Subir relojes a 500/222 con PSVshell; decidir recortes que cambien el juego | Coste real con combate; audio (FMOD traducido o propio) |
+| Traductor, reescrituras a mano (`tools/manual`, con Ghidra), arnés de PC, pruebas en la .62, recortes medidos | Añadir kubridge en `ur0:tai/config.txt` de la .62 (sonido); decidir recortes que cambien lo que se ve | Coste con combate y en otros niveles; convertidor (fase 7) |
 
 ## Fases
 | # | Fase | Estado | Cómo se sabe que está hecha |
 |---|---|---|---|
-| 1 | **Traductor más barato** (caché de despacho ✅, registros vivos ✅, float alineado ✅, XMM escalar ✅, convención del runtime ✅, menos entradas implícitas ✅, xmm0-3 y estado del hilo como parámetros ✅) | 🔶 ×0,99–1,89 (llamadas con float ×2,99) | Banco en la Vita: traducido ≤ 1,5× nativo en los 3 núcleos |
-| 2 | Traducir `Carrion.exe` entero y compilarlo para la Vita (`tools/traducir_todo.sh`, `tools/compilar_todo.ps1`) | ✅ 🖥️ 14-12: 107 388 funciones, **311/311 archivos compilan, 58,4 MiB ARM**, 0 llamadas sin definir (sin ejecutar aún) | 0 instrucciones sin traducir en lo alcanzable; tamaño ARM < 60 MiB |
-| 3 | **Arnés de PC** (`pc/`): el C traducido, compilado para x64 y ejecutado con las DLL reales (SDL2, OpenGL, FMOD, Lua) | ✅ 🖥️ 14-12: **menú y primer nivel** (tanque roto con clics del guion, criatura fuera, HUD, científicos moviéndose). 12 hilos, sin fallos en 75 s | Llega al menú y carga un nivel en el PC |
-| 3b | **¿Caben 30 fps?** Instrucciones exactas por función y nivel con el arnés (ver [FASE3B.md](FASE3B.md)) | ✅ 🖥️ 14-12: lógica a paso fijo de 60 Hz (2 por frame a 30 fps); hilo principal 1,9–4,1 M instr. x64/frame → ⚠️ 13–44 ms en la Vita | Coste por nivel y por parte, conocido |
-| 4 | Capa Win32 mínima para el runtime de .NET (memoria, hilos, TLS, eventos, GC sin suspender hilos). Pasos 4a–4f en [FASE4.md](FASE4.md) | 🔶 🖥️ 15-12: **4a hecha** (114 funciones usadas); 4d: el GC funciona sin `SuspendThread`. **4b hecha**: capa propia, 10 min en overworld sin errores; **4c hecha**: desenrollado propio, referencias nulas y divisiones por cero. ⚠️ [RAM-bound] overworld: ~210 MiB de objetos. **4d y 4e hechas**: GC e hilos a presión, 10 min sin fallos; corregidas las instrucciones `lock`. **4f hecha** ✅: en la Vita llega a `SDL_Init` a los 3 s. ⚠️ [RAM-bound] código de 71 MiB, no 60 | Igual que 3, sin `kernel32` real |
-| 5 | Vita: vitaGL (GLSL de MojoShader con su traductor), SDL2/mandos, Lua 5.4 nativo, FMOD | ⬜ | Menú y un nivel en la Vita ✅ |
-| 6 | Medir por nivel (CPU, GPU, RAM, VRAM) y **recortar hasta 30 fps** | ⬜ | 30 fps en los niveles probados, recorrido completo |
+| 1 | Traductor más barato | ✅ y mejorando (ver Registro y CHECKPOINT) | Banco en la Vita: traducido ≤ 1,5× nativo |
+| 2 | `Carrion.exe` entero traducido y compilado para la Vita | ✅ ~70 MB de código ARM | 0 instrucciones sin traducir en lo alcanzable |
+| 3 | Arnés de PC | ✅ 🖥️ menú y niveles; comparación bit a bit de las reescrituras (`X64_COMPRUEBA_MANUAL`) | Llega al menú y carga un nivel en el PC |
+| 3b | ¿Caben 30 fps? | ✅ 🖥️ hay que abaratar y recortar ([FASE3B.md](FASE3B.md)) | Coste por nivel conocido |
+| 4 | Capa Win32 mínima ([FASE4.md](FASE4.md)) | ✅ funciona en la Vita | Igual que 3, sin `kernel32` real |
+| 5 | Vita: gráficos (vitaGL, shaders), mandos, sonido | 🔶 gráficos y controles ✅ en la .62; sonido: FMOD oficial de Android con kubridge hecho, **aparcado** (kubridge no se carga en la .62) | Menú y un nivel en la Vita con sonido |
+| 6 | Medir por nivel y **recortar hasta 30 fps** | 🔶 solo jungle, 21 fps; sin recortes todavía | 30 fps en los niveles probados, recorrido completo |
 | 7 | Convertidor en PC (el VPK lleva código traducido: solo uso personal) | ⬜ | Clon limpio → VPK funcionando |
 
 ## Reglas de recorte (de `_VitaComun`, conocimiento 01, 12 y 13)
@@ -58,6 +63,12 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 | 15-12 | **Fase 4c.** Desenrollado propio (492.315 casos comparados con Windows); fallos del procesador convertidos en excepciones de .NET; inyector de fallos en el arnés | 🖥️ ver FASE4.md. Nada ejecutado en la Vita |
 | 15-12 | **Fases 4d y 4e.** Fallo corregido: las instrucciones `lock` podían perder una escritura y bloquear un hilo; ahora son atómicas reales. GC con verificador, generación 0 mínima, 12 núcleos y retardos al azar | 🖥️ overworld 10 min sin fallos; ver FASE4.md. Nada ejecutado en la Vita |
 | 15-12 | **Fase 4f: primer arranque en la Vita.** `os_vita.c`, anfitrión, lector de volcados; corregidas las atómicas de 64 bits desalineadas | ✅ Vita .61, 333 MHz: `SDL_Init` a los 3 s. Aún sin imagen. Código ARM: 71 MiB [RAM-bound] |
+| 15-12 | Primera imagen y jungle jugable en la Vita (.61): framebuffers virtuales, DXT5 al vuelo, shaders | ✅ |
+| 16-12 | Controles, tres núcleos, hojas en línea | ✅ jungle ~16 fps |
+| 17-12 | Intrínsecos MathF.Max/Min, fusión cmp/ucomiss + salto, llamadas limpias, xmm con su tipo, huecos de Vector2, M8..M64 sin `strb` | ✅ .62: 16,3 → **19,6 fps** |
+| 18-12 | Sonido con el FMOD oficial de Android (kubridge): aparcado. Muestreo con pila (`CARRION_FOCO`) | ✅ herramienta |
+| 18-12 | Bases de estáticos en línea (252 ayudantes, 2372 llamadas); fusión a través de `mov` | ✅ .62: ~20,0 fps |
+| 18-12 | Reescritas a mano con Ghidra (`tools/manual`): `468690`, `450530`, `468D20` (0 diferencias en PC) | ✅ .62: **21,0–21,3 fps** |
 | 14-12 | Arnés: traza de las últimas 64 funciones por hilo (`-DX64_TRAZA`), vigía cada 10 s (fps, actividad por hilo, funciones nativas más llamadas con su nombre), capturas del framebuffer cada 5 s, guion de teclado y ratón (`CARRION_TECLAS="6:RETURN,14:CLICK"`) | 🖥️ menú a ~2300 fps y primer nivel a ~650 fps en el PC (RTX, sin vsync, con la traza activa) |
 
 **Atómicas:** desde el 15-12 son operaciones atómicas reales; el cerrojo por dirección podía bloquear un hilo para siempre (FASE4.md, 4e). Probado con 12 hilos en el PC; falta el orden de memoria de ARM (4f).

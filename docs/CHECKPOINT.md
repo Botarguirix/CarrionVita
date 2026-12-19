@@ -1,22 +1,24 @@
-# Punto de control — 15-12-2026, hito 2 (primera imagen en la Vita)
+# Punto de control — 18-12-2026 (jungle en la Vita a 21 fps)
 
-Para retomar el trabajo en otra sesión. Leer también [ROADMAP.md](ROADMAP.md), [FASE4.md](FASE4.md) y `_VitaComun`.
+Para retomar el trabajo en otra sesión. Leer también [ROADMAP.md](ROADMAP.md) (estado y fases) y `_VitaComun`. Lo de abajo de "Bloqueo A" es historia por fechas; lo más nuevo, al final.
 
-## Empezar por aquí (la sesión que continúa, desde otra cuenta)
-
-1. Trabajar en esta misma carpeta, `D:\Proyectos\CarrionVita`: los cambios del hito 2 **no están en GitHub**, solo en este disco. No descartarlos ni hacer `git checkout`/`stash`/`clean`.
-2. El usuario **ya compró Carrion en GOG** (15-12-2026, vista la confirmación de compra), pero **todavía no está instalado**: lo instalará al llegar a casa. No pedirle que compre nada.
-3. Mientras no esté instalado, avanzar con el **bloqueo B** (compilador de shaders): no necesita el juego de GOG.
-4. Cuando avise de que está instalado, pedirle la ruta de la carpeta y seguir los pasos del **bloqueo A**.
+## Empezar por aquí
+- Carpeta `D:\Proyectos\CarrionVita`; todo subido a GitHub salvo el archivo `-` de la raíz (lista de símbolos del juego: **no subir**).
+- Consola: siempre la **.62** (`vita_reserva.sh tomar/soltar 62 "Carrion Vita"`). Pruebas con `vita/probar.sh <vpk|-> <s> "CARRION_SINSONIDO=1" "-disablemods -level jungle"`.
+- Cadena: `work/cadena9.sh` (traducir en WSL + `hojas.py`), `python -I tools/manual.py <dir>` (reescrituras a mano, también en `work/full` para el arnés), `tools/compilar_todo.ps1` (~40 min), `vita/construir.ps1`. Arnés: `pc/compilar_pc.ps1` (+ `X64_COMPRUEBA_MANUAL=1`), `pc/probar_arnes.ps1` (+ `CARRION_PASEO=55`).
+- Muestreo en la Vita: compilar con `-Def X64_MUESTRA`; `CARRION_MUESTRA=99:70` (hilo principal) y `CARRION_FOCO=<rva>`.
+- Ghidra sin ventana: `work/ghidra`, `tools/ghidra/Descompila.java`.
 
 ## Dónde está
-
 | Hito | Estado |
 |---|---|
-| 1. El juego arranca en la Vita hasta `SDL_Init` | ✅ subido a GitHub (`fe8682c`, fase 4f) |
-| 2. Primera imagen | ⏸️ a medias, **sin imagen todavía**. Código escrito, sin commit. Dos bloqueos (abajo) |
+| 1. Arranca en la Vita | ✅ |
+| 2. Primera imagen | ✅ 15-12 |
+| 3. Jungle jugable | ✅ 15-12 (.61), controles 16-12 |
+| 4. Rendimiento hacia 30 fps | 🔶 21,0–21,3 fps en jungle (.62, 444 MHz, sin sonido) |
+| 5. Sonido | ⏸️ aparcado: falta la línea de kubridge en `ur0:tai/config.txt` de la .62 (el agente no puede editarla) |
 
-Último commit: `fe8682c` (igual que GitHub). Cambios **sin commit**: `pc/arnes.c`, `vita/construir.ps1`, `vita/main.c`, `vita/probar.sh`, y nuevos `vita/nativas.c`, `vita/shader.c`, este archivo. El usuario aún no ha aprobado subirlos.
+Siguiente: reescribir a mano `449AB0` (rejilla del hilo de física, ~8 % de ese hilo; ojo: añade a una lista y puede llegar al GC) y `469060`; volver a muestrear el hilo principal tras las reescrituras.
 
 ## Bloqueo A: la copia de Steam se cierra si no hay Steam
 
