@@ -814,9 +814,21 @@ class Fn:
         (vuelve a las banderas) si alguna de esas direcciones resulta ser destino de un salto. None si no aplica."""
         if NO_FUSION or k <= 0: return None
         j = k - 1
-        while j >= 0 and self.ins[j].op.startswith("j") and self.ins[j].op[1:] in CC: j -= 1
+        dm, mm = 0, False      # registros y memoria escritos por los mov que hay entre el cmp/test y el salto
+        while j >= 0:
+            x = self.ins[j]
+            if x.op.startswith("j") and x.op[1:] in CC: j -= 1; continue
+            # mov/movzx/movsx (no tocan banderas) entre medias, como deja el JIT al recargar derrames: X64C_SIN_FUSION_MOV=1 lo quita
+            if (x.op in ("mov", "movzx", "movsx", "movsxd") and len(x.args) == 2 and not x.pre and not NO_FUSION_MOV
+                    and not any(self.is_mem(t_) and "rip" in t_ for t_ in x.args[:1])):
+                dm |= use_def(self, x)[1]
+                if self.is_mem(x.args[0]): mm = True
+                j -= 1; continue
+            break
         if j < 0: return None
         c = self.ins[j]
+        if (dm or mm) and (c.op not in ("cmp", "test") or (use_def(self, c)[0] & dm) or (mm and any(self.is_mem(t_) for t_ in c.args))):
+            return None
         if c.op in ("ucomiss", "comiss", "ucomisd", "comisd") and len(c.args) == 2 and not c.pre and not NO_FUSION_F:
             # banderas de ucomiss a,b: desordenado zf=pf=cf=1; a<b cf=1; a==b zf=1. Cada condicion como comparacion de C
             # con el mismo resultado ante NaN (las comparaciones ordenadas de C dan falso con NaN)
@@ -1597,6 +1609,7 @@ def intrinsic(pe, b):
 
 EPOCA = bool(os.environ.get("X64C_EPOCA"))
 NO_FUSION = bool(os.environ.get("X64C_SIN_FUSION"))   # sin fundir cmp/test con el salto (para comparar)
+NO_FUSION_MOV = bool(os.environ.get("X64C_SIN_FUSION_MOV"))   # sin saltarse mov entre el cmp/test y el salto
 NO_TRANSP = bool(os.environ.get("X64C_SIN_TRANSP"))   # llamadas a funciones que no tocan xmm: x0 no pasa por g_x[0]
 NO_CONDUCTOS = bool(os.environ.get("X64C_SIN_CONDUCTOS"))   # xmm que solo llevan ceros o copias de 16 bytes
 XK_DEBUG = os.environ.get("X64C_XK")                       # depuracion: tipos de los xmm de una funcion (rva)
