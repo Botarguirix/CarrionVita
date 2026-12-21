@@ -262,7 +262,36 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Siguiente en GPU: las pasadas siguen costando 3-4 ms netas cada una con shaders triviales; mirar el formato de los destinos (texturas lineales de vitaGL al leerlas) y la carga/guardado de cada escena (16 por fotograma).
 
 ## 20-12-2026: cuarto nucleo (CapUnlocker)
-- La consola de Carrion (reservada como `62`) esta ahora en la **IP .75**; `~/vita-agent-config-seasalt/config.json` ya apunta ahi.
 - CapUnlocker (GrapheneCt) **ya estaba instalado y cargado** en esa consola (`ur0:tai/config.txt`, *KERNEL, desde el 08-12; `plugins list`: loaded). No hubo que compilar ni tocar nada. Leido su codigo: ademas del nucleo 3 deja montar unidades del sistema y anula los `strcmp` del gestor de hilos.
 - Medido en la Vita (150 s, sin moverse): `CARRION_AFINIDAD=15` (hilos del juego en los nucleos 0-3) frente a 7 (0-2): jungle 21,1 -> 21,4 fps, weapons 24,2 -> 25,0. Ganancia pequena (el hilo principal es el limite). Desde el 20-12 es 15 por defecto (`CARRION_AFINIDAD=7` vuelve a 0-2; sin CapUnlocker crear el hilo falla).
 - `CARRION_AFINIDAD=15 CARRION_NUCLEOS=4`: jungle no termina "Tile gen. threads" en 150 s (con 4 hilos de generacion en 4 nucleos se queda atascado; con NUCLEOS=3 en overworld si iba). No usar sin mirarlo.
+
+## 20-12-2026 (2): fisica reescrita a mano y parpadeo corregido
+**Estado:** el usuario esta jugando en la .62 con `work/vita/carrion_fis6.vpk` (menu normal, sin sonido). No tocar la consola hasta que avise; despues leer `registro.txt` y soltar la reserva (`vita_reserva.sh soltar 62 "Carrion Vita"`). Sin commit ni push.
+- **Por que espera el hilo principal en jungle:** dos pasos de fisica por fotograma; en uno espera casi todo el trabajo del hilo de fisica (~10 ms). Acortar ese trabajo acorta el fotograma.
+- **Reescritas** (`tools/manual/`): fisica `449AB0` (cache de casillas), `447FB0`, `469060`, `468A00`; hilo principal `468BD0`, `437120`, `9DEF80`, `9DF0A0`, `403890`, `549140`. `CARRION_SIN_MANUAL=<bits>` vuelve a la traducida: 1, 2, 4, 8 las de fisica (en ese orden) y 16 las del hilo principal.
+- **PC, bit a bit (`X64_COMPRUEBA_MANUAL`):** 0 diferencias en todas las comparadas. `549140`: su atajo nunca llego a dejar recuento, **sin comprobar**.
+- **Vita, jungle, mismo VPK (fis2), sin espera al refresco:** traducidas 21,1-21,3 fps -> las cuatro de fisica 22,3-22,7. La criatura quieta en las dos. Las seis del hilo principal van en el VPK (fis4, fis5) pero **su ganancia no esta aislada**. En una pasada anterior (fis1) la criatura acabo en otro sitio: no se ha repetido, sin explicar.
+- **Parpadeo de pantalla completa (lo vio el usuario; las capturas no lo ensenan):** con dos buferes y sin esperar al refresco, vitaGL da por libre el bufer que aun se muestra y la GPU lo pinta a la vista. Detector `CARRION_PARPADEO=1` (lee en cada refresco el bufer en pantalla):
+  | jungle | destellos en 5 s | refrescos pintados a la vista en 5 s | fps |
+  |---|---|---|---|
+  | sin espera, 2 buferes | 17-27 | 22-36 | 22,3 |
+  | con espera, 2 buferes | 0 | 0 | 20,0 |
+  | con espera, 3 buferes (por defecto, fis5) | 0 | 0 | 19,9 |
+  `CARRION_VSYNC=0` y `CARRION_TRIPLE=0` vuelven a lo de antes. Medido solo en jungle.
+- **Pendiente 1, fallo intermitente en el PC:** `0xC0000005` direccion 0x1 en `4D510`, al recorrer el GC la pila durante la carga de jungle (marco `379520`, vuelta `379653`, fotograma 45-46), siempre igual. Con la version de hoy (modo comprobacion) 2 de unas 24 cargas; con todo por la traducida 0 de 18 (`work/arnes_sin`, sin modo comprobacion y con otro lanzador). No basta para culpar a lo de hoy. No visto en la Vita. Registros: `work/arnes/stderr_cuelgue.txt`, `stderr_fallo_con_4.txt`.
+- **Pendiente 2:** repetir la medida de parpadeo con fis6 (con el detector puesto el intercambio esperaba 5-7 ms; sin el, 0,1 ms).
+- **Sin comprobar en la Vita:** partida entera, guardar y volver a cargar, volver al menu desde una partida.
+- Herramientas en `work/`: `mide.sh`, `rafaga.sh`, `jugar.sh` (abre el menu normal y deja la consola reservada), `repite.ps1` (cargas repetidas en el PC).
+
+## 20-12-2026 (3): guardar partida
+- **Lo vio el usuario jugando** (menu normal, partida nueva): al guardar, `Save error: Unable to find an entry point named 'BCryptOpenAlgorithmProvider'` y `checkpoint_0.crn` de 0 bytes; al cargar, `Invalid file signature`. Cada partida lleva SHA-1 de `BCrypt.dll`, que la capa no tenia. Hechas las siete funciones en `runtime/win32mini.c` (SHA-1 comprobado con hashlib: 349 tamanos, 0 distintos).
+- **Vita (`carrion_fis6.vpk`):** guardar en jungle deja `checkpoint_0.crn` de 301 460 bytes; cerrada y vuelta a abrir la aplicacion, CONTINUE la carga (25,2 fps, 0 excepciones). Jungle va a 25 fps sin el detector de parpadeo: los 20 de fis5 se midieron con el detector puesto.
+- **"Mod Loader" del menu cerraba el juego con error:** lanza otro proceso (`CreateProcessW`). Ahora se acepta; deberia cerrarse limpio (**sin probar en la Vita**). Los mods no estan soportados.
+- **`vita-elf-create` se rompe (0xC0000374) segun la disposicion del ELF:** `construir.ps1` reintenta con relleno en `.text`. Antes de copiar una VPK, mirar que sea nueva.
+- Pruebas: `CARRION_PULSA=seg:boton,...` (Vita, pulsaciones programadas; X = 16384, abajo = 64), `CARRION_USUARIO=<carpeta>` (PC con `CARRION_CAPA=1`: no toca las partidas reales). En la ventana oculta del PC el juego no recibe el teclado dentro del nivel.
+
+## 21-12-2026: generador para publicar (v0.1.0-alpha)
+- `CONVERTIR.bat` -> `tools/convertir.py`: de la copia de GOG saca `work/para_la_vita/` (VPK y datos). Todo en Windows, sin WSL: el desensamblado de binutils de MSYS2 es identico al de WSL. Rechaza la copia de Steam (`steam_api64.dll`) y cualquier `Carrion.exe` con otro SHA-256.
+- Es la cadena de siempre con las rutas sueltas; `vita/construir.ps1` sigue para el trabajo diario. **Si cambian las opciones de compilacion, las librerias o los fuentes de uno, cambiar los dos.**
+- Notas y pasos del release: [PUBLICAR.md](PUBLICAR.md). La VPK generada nunca se adjunta: lleva codigo del juego.

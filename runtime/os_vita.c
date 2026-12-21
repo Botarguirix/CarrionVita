@@ -155,4 +155,6 @@ int os_entorno(const char *nombre, char *b, size_t n) {
     return -1;
 }
 void os_azar(void *b, uint32_t n) { for (uint8_t *p = b; n;) { uint32_t k = n > 64 ? 64 : n; sceKernelGetRandomNumber(p, k); p += k; n -= k; } }
-void os_fin(int codigo) { sceKernelExitProcess(codigo); for (;;) sceKernelDelayThread(1000000); }
+static int g_relanza;
+void os_relanza(void) { g_relanza = 1; }
+void os_fin(int codigo) { if (g_relanza) bench_log("[vita] el juego pidio reiniciarse (Mod Loader): se cierra\n"); sceKernelExitProcess(codigo); for (;;) sceKernelDelayThread(1000000); }

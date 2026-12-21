@@ -53,6 +53,7 @@ struct hinfo { DWORD tid; struct x64_traza *tr; volatile uint32_t *n; uint32_t v
 static struct hinfo g_hilos[128]; static volatile LONG g_nhilos;
 static WCHAR g_capdir[MAX_PATH]; static volatile LONG g_frames;
 #include "perfil.h"
+int x64_sin_manual;   /* en la Vita, CARRION_SIN_MANUAL (vita/main.c); en el PC siempre 0 */
 static int con_capa(void);
 static void ensure_thread(int main_thread) {
     if (t_stack) return;
@@ -272,7 +273,7 @@ static void antes_de_swap(uint64_t win) {
     for (int i = 0; i < g_ntec; i++) {
         struct tecla *k = &g_tec[i];
         if (k->fase == 0 && now - t0 >= k->t) { pulsar(win, k, 1); k->fase = 1; }
-        else if (k->fase == 1 && now - t0 >= k->t + (k->sc < 0 ? 250 : 120)) { pulsar(win, k, 0); k->fase = 2; }
+        else if (k->fase == 1 && now - t0 >= k->t + (k->sc < 0 ? 250 : k->sc == 44 ? 700 : 120)) { pulsar(win, k, 0); k->fase = 2; }
     }
     if ((LONG)(now - t_next) >= 0 && ncap < 40) { t_next = now + 5000; capturar(win, ++ncap); }
 }

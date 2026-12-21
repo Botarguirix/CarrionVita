@@ -86,6 +86,7 @@ int os_recorta(void *f) { return SetEndOfFile(f) ? 0 : (int)GetLastError(); }
 int os_cambia_dir(const char *ruta) { WCHAR w[1024]; return SetCurrentDirectoryW(ancho(ruta, w)) ? 0 : (int)GetLastError(); }
 void os_dir_actual(char *b, size_t n) { WCHAR w[1024]; GetCurrentDirectoryW(1024, w); WideCharToMultiByte(CP_UTF8, 0, w, -1, b, (int)n, NULL, NULL); }
 int os_carpeta(const uint8_t guid[16], char *b, size_t n) {
+    if (os_entorno("CARRION_USUARIO", b, n) > 0) return 0;   /* pruebas de guardado: no tocar las partidas reales del usuario */
     PWSTR p = NULL; GUID g; memcpy(&g, guid, 16);
     HRESULT r = SHGetKnownFolderPath(&g, 0, NULL, &p);
     if (r == S_OK) WideCharToMultiByte(CP_UTF8, 0, p, -1, b, (int)n, NULL, NULL);
@@ -102,6 +103,7 @@ void os_azar(void *b, uint32_t n) {
     static BOOLEAN (WINAPI *f)(void *, ULONG); if (!f) f = (void *)GetProcAddress(LoadLibraryA("advapi32.dll"), "SystemFunction036");
     f(b, n);
 }
+void os_relanza(void) { }
 void os_fin(int codigo) { fflush(NULL); ExitProcess((UINT)codigo); }
 void *os_dl_abre(const char *nombre) { WCHAR w[1024]; return LoadLibraryW(ancho(nombre, w)); }
 void *os_dl_busca(void *m, const char *nombre) { return (void *)GetProcAddress((HMODULE)m, nombre); }

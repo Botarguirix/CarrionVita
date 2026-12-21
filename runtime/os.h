@@ -58,6 +58,7 @@ int os_carpeta(const uint8_t guid[16], char *b, size_t n);
 void os_consola(const void *b, uint32_t n);
 int os_entorno(const char *nombre, char *b, size_t n); /* longitud, o -1 si no existe */
 void os_azar(void *b, uint32_t n);
+void os_relanza(void);   /* el juego ha pedido reiniciarse */
 void os_fin(int codigo) __attribute__((noreturn));
 void *os_dl_abre(const char *nombre);                  /* bibliotecas que no son de Windows: SDL2, FMOD, steam_api... */
 void *os_dl_busca(void *m, const char *nombre);

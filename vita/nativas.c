@@ -1,6 +1,7 @@
 #include <math.h>
 /* Funciones nativas que pide el juego, hechas para la Vita: SDL2 (ventana, eventos, mando), OpenGL sobre vitaGL,
  * FMOD mudo (si no hay FMOD de verdad: fmod.c) y steam_api sin Steam. Se buscan por nombre; lo que falta aqui se anota en el registro ([falta]). */
+#include <psp2/display.h>
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 #include <psp2/io/fcntl.h>
@@ -64,11 +65,20 @@ static void paseo(void) {
     g_pad.lx = (uint8_t)(128 + (int)(127 * x / m)); g_pad.ly = (uint8_t)(128 + (int)(127 * y / m));
     if (k % 3 == 2) g_pad.buttons |= SCE_CTRL_RTRIGGER; else g_pad.buttons &= ~SCE_CTRL_RTRIGGER;
 }
+/* CARRION_PULSA=seg:boton,seg:boton...: pulsaciones programadas de 0,5 s (segundos desde el primer evento, boton de SceCtrl en decimal); para pruebas */
+static void pulsa(void) {
+    static struct { double t; unsigned b; int dicho; } P_[16]; static int n = -1; static uint64_t t0;
+    if (n < 0) { char b[256]; n = 0; t0 = ahora(); if (os_entorno("CARRION_PULSA", b, sizeof b) > 0) for (char *q = strtok(b, ","); q && n < 16; q = strtok(NULL, ",")) { char *c = strchr(q, ':'); if (c) { P_[n].t = atof(q); P_[n++].b = (unsigned)atoi(c + 1); } } }
+    double sg = n ? (double)(ahora() - t0) / 1e6 : 0;
+    for (int i = 0; i < n; i++) if (sg >= P_[i].t && (sg < P_[i].t + 0.5 || !P_[i].dicho)) { if (!P_[i].dicho) { P_[i].dicho = 1; P_[i].t = sg; bench_log("[pulsa] 0x%X a los %.1f s\n", P_[i].b, sg); } g_pad.buttons |= P_[i].b; }
+}
 N(s_evento) {
     uint32_t t = 0, q = 0; sceCtrlPeekBufferPositive(0, &g_pad, 1);
     { static int reg = -1; static uint32_t antes; if (reg < 0) { char b[8]; reg = os_entorno("CARRION_MANDO", b, sizeof b) > 0; }
+      if (reg > 0) { static int ej; int e = 0; const uint8_t v[4] = { g_pad.lx, g_pad.ly, g_pad.rx, g_pad.ry }; for (int k = 0; k < 4; k++) if (v[k] < 128 - 40 || v[k] > 128 + 40) e |= 1 << k;
+        if (e != ej) { ej = e; bench_log("[mando] sticks %d %d %d %d\n", v[0], v[1], v[2], v[3]); } }
       if (reg && g_pad.buttons != antes) { bench_log("[mando] botones 0x%X\n", (unsigned)g_pad.buttons); antes = g_pad.buttons; } }
-    paseo();
+    paseo(); pulsa();
     if (!g_mando_avisado) { g_mando_avisado = 1; t = 0x605; }                /* JOYDEVICEADDED, indice 0 */
     if (!t) return 0;
     if (rcx) { memset(P(rcx), 0, 56); M32(rcx) = t; M32(rcx + 4) = (uint32_t)(ahora() / 1000); M32(rcx + 8) = q; }
@@ -92,14 +102,35 @@ static int g_gl; static uint32_t g_tipo[512]; static char g_ok[512]; static int 
 static uint32_t g_ce_unidad = GL_TEXTURE0, g_ce_tex[32] = {[0 ... 31] = 0xFFFFFFFFu}, g_ce_prog = 0xFFFFFFFFu, g_ce_bf[4], g_ce_on[8] = {2, 2, 2, 2, 2, 2, 2, 2}; static int g_ce_bfok;
 static int ce_cap(uint32_t c) { switch (c) { case GL_BLEND: return 0; case GL_DEPTH_TEST: return 1; case GL_STENCIL_TEST: return 2; case GL_SCISSOR_TEST: return 3; case GL_CULL_FACE: return 4; case GL_POLYGON_OFFSET_FILL: return 5; } return -1; }
 static void fallo_gl(const char *donde) { GLenum e = glGetError(); if (e && g_avisos < 60) { g_avisos++; bench_log("[gl] error 0x%X en %s\n", e, donde); } }
+/* CARRION_PARPADEO=1: en cada refresco lee una rejilla del bufer que esta de verdad en pantalla (las capturas no ven esto).
+   "pintado a la vista": el mismo bufer cambia mientras se muestra. "destello": un fotograma se aparta a la vez del anterior y del siguiente. */
+#define PX 24
+#define PY 14
+static void par_lee(const SceDisplayFrameBuf *f, uint8_t *g) {
+    for (int y = 0; y < PY; y++) for (int x = 0; x < PX; x++) { uint32_t c = ((volatile uint32_t *)f->base)[(y * 39 + 18) * f->pitch + x * 40 + 20]; g[y * PX + x] = (uint8_t)(((c & 0xFF) + ((c >> 8) & 0xFF) * 2 + ((c >> 16) & 0xFF)) >> 2); }
+}
+static int par_hilo(SceSize n, void *a) {
+    (void)n; (void)a; static uint8_t g[3][PX * PY], v[PX * PY]; void *base = 0; unsigned ref = 0, vista = 0, cambios = 0, dest = 0, avis = 0, nf = 0; uint64_t t0 = ahora();
+    for (;;) {
+        sceDisplayWaitVblankStart(); SceDisplayFrameBuf f = {.size = sizeof f}; if (sceDisplayGetFrameBuf(&f, SCE_DISPLAY_SETBUF_IMMEDIATE) < 0 || !f.base) continue;
+        ref++; if (f.base != base) { base = f.base; cambios++; memcpy(g[0], g[1], sizeof v); memcpy(g[1], g[2], sizeof v); par_lee(&f, g[2]); nf++;
+            if (nf > 3) { int m = 0, x0 = PX, x1 = 0, y0 = PY, y1 = 0; for (int i = 0; i < PX * PY; i++) { int p = g[0][i], q = g[1][i], r = g[2][i], d = q - p, e = q - r, h = p - r; if (((d > 24 && e > 24) || (d < -24 && e < -24)) && h < 12 && h > -12) { int x = i % PX, y = i / PX; m++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+                if (m > 12) { dest++; if (avis++ < 40) bench_log("[parpadeo] destello a los %.1f s: %d de %d puntos, zona %d,%d a %d,%d\n", ahora() / 1e6, m, PX * PY, x0 * 40, y0 * 39, x1 * 40 + 39, y1 * 39 + 38); } } }
+        sceKernelDelayThread(9000); SceDisplayFrameBuf k = {.size = sizeof k}; sceDisplayGetFrameBuf(&k, SCE_DISPLAY_SETBUF_IMMEDIATE); par_lee(&f, v);
+        { int m = 0; for (int i = 0; i < PX * PY; i++) m += v[i] != g[2][i]; if (m) { vista++; memcpy(g[2], v, sizeof v); } }
+        if (ahora() - t0 >= 5000000) { bench_log("[parpadeo] %u refrescos, %u cambios de bufer, %u pintado a la vista, %u destellos\n", ref, cambios, vista, dest); t0 = ahora(); ref = cambios = vista = dest = 0; }
+    }
+    return 0;
+}
 static void gl_arranca(void) {
     if (g_gl) return;
     g_gl = 1; uint64_t t = ahora(); char b[16]; g_glchk = os_entorno("CARRION_GLCHK", b, sizeof b) > 0; int ram = os_entorno("CARRION_GLRAM", b, sizeof b) > 0 ? atoi(b) : 12, vram = os_entorno("CARRION_GLVRAM", b, sizeof b) > 0 ? atoi(b) : 106;
     bench_log("[memoria] antes de vitaGL: %u MiB libres\n", (unsigned)(os_vita_libre() >> 20));
     { int r = os_entorno("CARRION_SHADER_RAPIDO", b, sizeof b) > 0 ? atoi(b) : 1;   /* 1 (por defecto): media precision donde se pueda (los shaders piden mediump; lab 25,8 -> 28,5 fps, imagen igual); 0: como vitaGL; 2: ademas optimizacion insegura */
       if (r) { vglSetupRuntimeShaderCompiler(r >= 2 ? SHARK_OPT_UNSAFE : SHARK_OPT_FAST, GL_TRUE, GL_TRUE, GL_TRUE); bench_log("[gl] shaders: precision rapida%s\n", r >= 2 ? " y optimizacion insegura" : ""); } }
-    vglSetupRenderTargetScenesNum(2, 4); vglSetCircularPoolSize(8u << 20); vglSetParamBufferSize(6u << 20); vglUseTripleBuffering(GL_FALSE);
-    vglInitWithCustomSizes(0, ANCHO, ALTO, ram << 20, vram << 20, 0, 0, SCE_GXM_MULTISAMPLE_NONE); vglWaitVblankStart(GL_FALSE);
+    vglSetupRenderTargetScenesNum(2, 4); vglSetCircularPoolSize(8u << 20); vglSetParamBufferSize(6u << 20); { int tri = os_entorno("CARRION_TRIPLE", b, sizeof b) > 0 ? atoi(b) : 1; vglUseTripleBuffering(tri ? GL_TRUE : GL_FALSE); bench_log("[gl] buferes de pantalla: %d\n", tri ? 3 : 2); }   /* con tres, esperar al refresco no frena al juego (2 MiB de VRAM) */
+    vglInitWithCustomSizes(0, ANCHO, ALTO, ram << 20, vram << 20, 0, 0, SCE_GXM_MULTISAMPLE_NONE); { int vs = os_entorno("CARRION_VSYNC", b, sizeof b) > 0 ? atoi(b) : 1; vglWaitVblankStart(vs ? GL_TRUE : GL_FALSE); bench_log("[gl] espera al refresco: %s\n", vs ? "si" : "no"); }   /* sin espera, con dos buferes la GPU puede pintar el que aun esta en pantalla */
+    if (os_entorno("CARRION_PARPADEO", b, sizeof b) > 0 && atoi(b)) { SceUID h = sceKernelCreateThread("parpadeo", par_hilo, 64, 0x4000, 0, 0, NULL); if (h >= 0) sceKernelStartThread(h, 0, NULL); }
     bench_log("[gl] vitaGL en marcha en %u ms; VRAM libre %u KiB, RAM propia libre %u KiB; sistema %u MiB\n", (unsigned)((ahora() - t) / 1000), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 10), (unsigned)(vglMemFree(VGL_MEM_RAM) >> 10), (unsigned)(os_vita_libre() >> 20));
     fallo_gl("arranque");
 }

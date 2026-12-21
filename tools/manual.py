@@ -19,10 +19,13 @@ for raiz, _, fs in os.walk(d):
                 t = open(p, encoding="utf-8").read()
                 if not any(("uint64_t fa_%s(" % r) in t or ("uint64_t fa_%s_trad(" % r) in t for r in pend): break
                 s = t
-            if re.search(r"^uint64_t fa_%s_trad\(.*\) \{$" % rva, s, re.M):
-                pend.pop(rva); print("manual: fa_%s ya estaba en %s" % (rva, os.path.relpath(p, d))); continue
+            if re.search(r"^uint64_t fa_%s_trad\(.*\) \{$" % rva, s, re.M):   # ya estaba: se pone al dia el texto manual
+                marca = "\n/* ---- manual: tools/manual/m%s.c ---- */\n" % rva; i = s.index(marca) + len(marca); j = s.find("\n/* ---- manual: ", i); j = len(s) if j < 0 else j
+                txt = pend.pop(rva); print("manual: fa_%s ya estaba en %s%s" % (rva, os.path.relpath(p, d), "" if s[i:j] == txt else " (actualizada)")); s = s[:i] + txt + s[j:]; continue
             if pat.search(s):
                 s = pat.sub(lambda m: m.group(1) + m.group(2)[:-2] + ";\n" + m.group(1) + "_trad" + m.group(2), s, count=1) + "\n/* ---- manual: tools/manual/m%s.c ---- */\n" % rva + pend.pop(rva)
                 print("manual: fa_%s en %s" % (rva, os.path.relpath(p, d)))
-        if s is not None: open(p, "w", encoding="utf-8", newline="").write(s)
+        if s is not None and s != t:
+            open(p, "w", encoding="utf-8", newline="").write(s); o = p[:-2] + ".o"
+            if os.path.exists(o): os.remove(o)   # hay que recompilarlo
 for rva in pend: print("manual: fa_%s no encontrada" % rva); sys.exit(1)

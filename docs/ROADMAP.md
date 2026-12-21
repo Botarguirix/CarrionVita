@@ -70,6 +70,7 @@ Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ e
 | 18-12 | Bases de estáticos en línea (252 ayudantes, 2372 llamadas); fusión a través de `mov` | ✅ .62: ~20,0 fps |
 | 18-12 | Reescritas a mano con Ghidra (`tools/manual`): `468690`, `450530`, `468D20` (0 diferencias en PC) | ✅ .62: **21,0–21,3 fps** |
 | 14-12 | Arnés: traza de las últimas 64 funciones por hilo (`-DX64_TRAZA`), vigía cada 10 s (fps, actividad por hilo, funciones nativas más llamadas con su nombre), capturas del framebuffer cada 5 s, guion de teclado y ratón (`CARRION_TECLAS="6:RETURN,14:CLICK"`) | 🖥️ menú a ~2300 fps y primer nivel a ~650 fps en el PC (RTX, sin vsync, con la traza activa) |
+| 20-12 | Física reescrita a mano (4 funciones) y parpadeo de pantalla completa corregido (espera al refresco, 3 búferes) | ✅ Vita, jungle: 21,2 → 22,6 fps por la física; con la espera al refresco 20 fps y 0 destellos (antes 4-5 por segundo) |
 
 **Atómicas:** desde el 15-12 son operaciones atómicas reales; el cerrojo por dirección podía bloquear un hilo para siempre (FASE4.md, 4e). Probado con 12 hilos en el PC; falta el orden de memoria de ARM (4f).
 

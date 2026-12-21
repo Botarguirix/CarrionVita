@@ -646,6 +646,52 @@ W(EventRegister) { if (r9) M64(r9) = 1; return 0; }
 W(GetConsoleScreenBufferInfo) { FALLA(6); }
 W(GetConsoleOutputCP) { return 65001; }
 W(BCryptGenRandom) { os_azar(P(rdx), U32(r8)); return 0; }
+/* BCrypt: solo SHA-1, con lo que el juego firma y comprueba cada partida guardada (sin esto, "Save error" y un .crn de 0 bytes) */
+struct sha1 { uint32_t h[5]; uint64_t n; uint8_t b[64]; };
+static void sha1_ini(struct sha1 *s) { static const uint32_t I[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u}; memcpy(s->h, I, 20); s->n = 0; }
+static void sha1_bloque(uint32_t *h, const uint8_t *p) {
+    uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    #define ROL(x, n) ((x) << (n) | (x) >> (32 - (n)))
+    for (int i = 0; i < 16; i++) w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 80; i++) { uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = ROL(x, 1); }
+    for (int i = 0; i < 80; i++) {
+        uint32_t f = i < 20 ? ((b & c) | (~b & d)) + 0x5A827999u : i < 40 ? (b ^ c ^ d) + 0x6ED9EBA1u : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8F1BBCDCu : (b ^ c ^ d) + 0xCA62C1D6u;
+        uint32_t t = ROL(a, 5) + f + e + w[i]; e = d; d = c; c = ROL(b, 30); b = a; a = t;
+    }
+    #undef ROL
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+}
+static void sha1_mas(struct sha1 *s, const uint8_t *p, size_t n) {
+    size_t k = s->n & 63; s->n += n;
+    if (k) { size_t q = 64 - k; if (q > n) q = n; memcpy(s->b + k, p, q); p += q; n -= q; if (k + q < 64) return; sha1_bloque(s->h, s->b); }
+    for (; n >= 64; p += 64, n -= 64) sha1_bloque(s->h, p);
+    memcpy(s->b, p, n);
+}
+static void sha1_fin(struct sha1 *s, uint8_t *o) {
+    uint64_t bits = s->n * 8; uint8_t z[72] = {0x80}; size_t k = s->n & 63, q = (k < 56 ? 56 : 120) - k;
+    for (int i = 0; i < 8; i++) z[q + i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_mas(s, z, q + 8); for (int i = 0; i < 20; i++) o[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
+}
+static int es16(uint64_t a, const char *t) { const uint16_t *s = P(a); if (!a) return 0; while (*t && *s == (uint8_t)*t) s++, t++; return !*t && !*s; }
+#define BC_NO 0xC0000225u   /* STATUS_NOT_FOUND */
+W(BCryptOpenAlgorithmProvider) {   /* &alg, nombre, proveedor, marcas (8: HMAC) */
+    if (!es16(rdx, "SHA1") || U32(r9) & 8) { char b[64]; bench_log("[capa] FALTA BCrypt %s marcas 0x%X\n", ruta(rdx, b, sizeof b), U32(r9)); return BC_NO; }
+    static uint64_t alg; M64(rcx) = HND(&alg); return 0;
+}
+W(BCryptCloseAlgorithmProvider) { return 0; }
+W(BCryptGetProperty) {             /* objeto, nombre, salida, tam, &escrito */
+    uint64_t pn = ARG(5); uint32_t v; if (es16(rdx, "HashDigestLength")) v = 20; else if (es16(rdx, "ObjectLength")) v = sizeof(struct sha1); else if (es16(rdx, "HashBlockLength")) v = 64; else return BC_NO;
+    if (pn) M32(pn) = 4; if (r8) { if (U32(r9) < 4) return 0xC0000023u; M32(r8) = v; } return 0;
+}
+W(BCryptCreateHash) { struct sha1 *s = malloc(sizeof *s); if (!s) return 0xC0000017u; sha1_ini(s); M64(rdx) = HND(s); return 0; }   /* alg, &hash, ... */
+W(BCryptHashData) { sha1_mas(P(rcx), P(rdx), U32(r8)); return 0; }
+W(BCryptFinishHash) { if (U32(r8) != 20) return 0xC000000Du; sha1_fin(P(rcx), P(rdx)); sha1_ini(P(rcx)); return 0; }   /* reutilizable: queda listo para otro */
+W(BCryptDestroyHash) { free(P(rcx)); return 0; }
+/* "Mod Loader" del menu reinicia el juego lanzando otro proceso: aqui se acepta y el juego se cierra limpio */
+W(CreateProcessW) {
+    uint64_t pi = ARG(10); bench_log("[capa] CreateProcessW: el juego pide reiniciarse\n"); os_relanza();
+    M64(pi) = HND(nuevo(O_OTRO)); M64(pi + 8) = HND(nuevo(O_OTRO)); M32(pi + 16) = 1001; M32(pi + 20) = 1001; return 1;
+}
 W(CoCreateGuid) { uint8_t *g = P(rcx); os_azar(g, 16); g[7] = (g[7] & 15) | 0x40; g[8] = (g[8] & 63) | 0x80; return 0; }
 W(CoInitializeEx) { uint32_t q = U32(rdx) & 2 ? 2 : 1, v = T_COM; if (v && v != q) return 0x80010106u; T_COM = q; return v ? 1 : 0; }
 /* CoCreateInstance(clsid, externo, contexto, iid, &obj): no hay COM en la Vita; "clase no registrada" para que el juego siga su
@@ -752,7 +798,7 @@ static const struct { const char *nom; xfn fn; } TAB[] = {
     F(GetEnvironmentVariableW), SI(SetEnvironmentVariableW), F(GetEnvironmentStringsW), SI(FreeEnvironmentStringsW), F(GetSystemInfo), F(GetProcessAffinityMask), F(GetNumaHighestNodeNumber), F(GetLogicalProcessorInformation), NO(GetLargePageMinimum),
     F(IsProcessorFeaturePresent), NO(IsDebuggerPresent), F(IsProcessInJob), F(OpenProcess), F(GetExitCodeProcess), SI(SetProcessWorkingSetSize), F(OpenProcessToken), F(LookupPrivilegeValueW), SI(AdjustTokenPrivileges), F(GetVersionExW), F(VerSetConditionMask), SI(VerifyVersionInfoW),
     F(NtQuerySystemInformation), F(EventRegister), NO(EventEnabled), NO(EventWrite), NO(EventSetInformation), NO(EventUnregister), F(GetConsoleScreenBufferInfo), NO(SetConsoleTextAttribute), NO(GetConsoleMode), F(GetConsoleOutputCP), SI(SetProcessDPIAware),
-    F(BCryptGenRandom), F(CoCreateGuid), F(CoInitializeEx), F(CoCreateInstance), NO(CoUninitialize), F(CoGetApartmentType), F(ExitProcess), F(TerminateProcess), F(RaiseFailFastException), F(RtlPcToFileHeader),
+    F(BCryptGenRandom), F(BCryptOpenAlgorithmProvider), F(BCryptCloseAlgorithmProvider), F(BCryptGetProperty), F(BCryptCreateHash), F(BCryptHashData), F(BCryptFinishHash), F(BCryptDestroyHash), F(CreateProcessW), F(CoCreateGuid), F(CoInitializeEx), F(CoCreateInstance), NO(CoUninitialize), F(CoGetApartmentType), F(ExitProcess), F(TerminateProcess), F(RaiseFailFastException), F(RtlPcToFileHeader),
     F(RtlLookupFunctionEntry), F(RtlVirtualUnwind), F(RtlCaptureContext), F(RaiseException), F(RtlUnwindEx),
     SI(AddVectoredExceptionHandler), NO(SetUnhandledExceptionFilter), NO(UnhandledExceptionFilter), NO(DebugBreak),
 };
