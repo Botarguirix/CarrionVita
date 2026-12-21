@@ -60,6 +60,10 @@ static int arranca(SceSize n, void *p) { (void)n; struct arr a = *(struct arr *)
 void *os_hilo_crea_pila(void (*fn)(void *), void *arg, size_t pila) {
     struct arr a = { fn, arg };
     SceUID h = sceKernelCreateThread("carrion", arranca, 160, pila, 0, afinidad(), NULL);
+    if (h < 0 && afinidad() & (8 << 16)) {   /* sin CapUnlocker el nucleo 3 no se puede pedir: nucleos 0-2 */
+        static int avisado; if (!avisado) { avisado = 1; bench_log("[vita] el nucleo 3 no esta disponible (0x%08X): hilos en los nucleos 0-2\n", h); }
+        h = sceKernelCreateThread("carrion", arranca, 160, pila, 0, afinidad() & ~(8 << 16), NULL);
+    }
     if (h < 0) { bench_log("[error] crear hilo (%u KiB): 0x%08X\n", (unsigned)(pila >> 10), h); return NULL; }
     int r = sceKernelStartThread(h, sizeof a, &a); if (r < 0) { bench_log("[error] arrancar hilo: 0x%08X\n", r); sceKernelDeleteThread(h); return NULL; }
     return (void *)(uintptr_t)h;
