@@ -52,7 +52,7 @@ int os_sem_baja(os_sem *s, uint32_t ms) {
     SceUInt t = ms * 1000u; return sceKernelWaitSema(u, 1, &t) >= 0;
 }
 /* Todos los hilos del juego en el mismo nucleo: el codigo x64 cuenta con un orden de memoria que ARM no da entre nucleos. */
-static int afinidad(void) { int m = env_num("CARRION_AFINIDAD", 7); return m << 16; }   /* nucleos 0-2: con todo en el 0, el hilo principal esperaba al de fisica en su propio nucleo */
+static int afinidad(void) { int m = env_num("CARRION_AFINIDAD", 15); return m << 16; }   /* nucleos 0-3 (el 3 lo abre CapUnlocker; 20-12: jungle 21,1->21,4, weapons 24,2->25,0); 7 = 0-2. Antes: con todo en el 0, el hilo principal esperaba al de fisica en su propio nucleo */
 static int prioridad(int p) { return p >= 15 ? 150 : p <= -15 ? 170 : 160 - p * 2; }
 struct arr { void (*fn)(void *); void *arg; };
 void os_vita_fpu(void) { __asm__ volatile("vmsr fpscr, %0" :: "r"(0)); }       /* sin redondear a cero los numeros muy pequenos, como el x64 */

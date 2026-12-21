@@ -260,3 +260,9 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
   | weapons | 25,0 | 25,4 | 0,1 ms (CPU) |
   | jungle | 21,5 | 21,2-21,5 | 0,1 ms (CPU) |
 - Siguiente en GPU: las pasadas siguen costando 3-4 ms netas cada una con shaders triviales; mirar el formato de los destinos (texturas lineales de vitaGL al leerlas) y la carga/guardado de cada escena (16 por fotograma).
+
+## 20-12-2026: cuarto nucleo (CapUnlocker)
+- La consola de Carrion (reservada como `62`) esta ahora en la **IP .75**; `~/vita-agent-config-seasalt/config.json` ya apunta ahi.
+- CapUnlocker (GrapheneCt) **ya estaba instalado y cargado** en esa consola (`ur0:tai/config.txt`, *KERNEL, desde el 08-12; `plugins list`: loaded). No hubo que compilar ni tocar nada. Leido su codigo: ademas del nucleo 3 deja montar unidades del sistema y anula los `strcmp` del gestor de hilos.
+- Medido en la Vita (150 s, sin moverse): `CARRION_AFINIDAD=15` (hilos del juego en los nucleos 0-3) frente a 7 (0-2): jungle 21,1 -> 21,4 fps, weapons 24,2 -> 25,0. Ganancia pequena (el hilo principal es el limite). Desde el 20-12 es 15 por defecto (`CARRION_AFINIDAD=7` vuelve a 0-2; sin CapUnlocker crear el hilo falla).
+- `CARRION_AFINIDAD=15 CARRION_NUCLEOS=4`: jungle no termina "Tile gen. threads" en 150 s (con 4 hilos de generacion en 4 nucleos se queda atascado; con NUCLEOS=3 en overworld si iba). No usar sin mirarlo.
