@@ -15,7 +15,8 @@ def convierte(par):
         if blo:
             out.append("  X64_BB(%d);\n" % len(blo)); out.extend(blo); blo.clear()
     for l in open(src, encoding="latin-1", newline="\n"):
-        if "X64_ENTRY(0x" in l:
+        # solo la entrada de la funcion (sangria de 2): en las reescrituras a mano X64_ENTRY puede ir dentro de un bloque
+        if "X64_ENTRY(0x" in l and not l.startswith("    "):
             dentro = True
             m = re.search(r"X64_ENTRY\(0x([0-9A-F]+)u", l)
             out.append(l.rstrip("\n") + (" if (x64_salta(0x%su)) return 0;\n" % m.group(1) if m.group(1) in SALTA else "\n")); continue

@@ -156,7 +156,7 @@ static void shader_compila(GLuint h, const char *glsl) {
         }
         n = 256u << 10;   /* vglGetShaderBinary dice cuanto ocupo */
         /* guardar el .gxp: vglGetShaderBinary cae en serialize_shader (.61, 15-12): apagado hasta mirarlo */
-        if (getenv("CARRION_GUARDA_GXP") && n && (bin = malloc(n))) {
+        char gg[8]; if (os_entorno("CARRION_GUARDA_GXP", gg, sizeof gg) > 0 && n && (bin = malloc(n))) {
             GLsizei got = 0; vglGetShaderBinary(h, (GLsizei)n, &got, bin); n = (uint32_t)got;
             sceIoMkdir(RAIZ "/shaders", 0777); f = sceIoOpen(ruta, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666); if (f >= 0) { sceIoWrite(f, bin, n); sceIoClose(f); }
             free(bin);

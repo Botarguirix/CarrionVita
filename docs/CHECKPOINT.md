@@ -59,6 +59,20 @@ Pasos cuando esté instalada (nada de esto está comprobado aún):
 
 `prueba_graficos` ejecuta siempre al principio el diagnóstico del compilador (`pr_diag`); `main.c` tiene otro apagado con `if (0)`. Quitar ambos al resolver B. Si falta un shader, la prueba cae en `glAttachShader` (identificador nulo).
 
+## Estado en Vita3K (aparte: no cuenta como verificado)
+Lo que pasa en el emulador se apunta solo aquí y en las secciones marcadas **[Vita3K]**; nunca en las tablas de la consola ni como «funciona». La referencia sigue siendo la Vita.
+
+| Qué | Vita3K 4190 (octubre, `work/vita3k/emu`) | Vita3K 4713 (continuous 21-12, `work/vita3k/emu2`) |
+|---|---|---|
+| Backend Vulkan | cae al crear un búfer (GTX 1660 Ti) | sin probar |
+| Arranque, datos, `Carrion.exe`, runtime, GC, hilos | sí | sí |
+| `libshacccg` (LLE) y vitaGL | cargan; el emulador cae poco después (salto a 0x0) | sí |
+| Carga de jungle | no llega | sí (8,6 s) |
+| Fotogramas | no | algunos; para en el shader `95BA63BF` (cae o se cuelga) |
+| fps e imagen | no valen | no valen |
+
+Cada version del emulador tiene su propio sistema de archivos y su salida: `emu` -> `work/vita3k/fs` y `salida_emu.txt`; `emu2` -> `work/vita3k/fs_4713` y `salida_emu2.txt` (`lanza.ps1 -Emu emu2`). En `fs_4713` esta instalado carrion_gl4. `CARRION_GUARDA_GXP=1` ya se lee de `entorno.txt`, pero en el emulador cae al primer shader (`vglGetShaderBinary`, como en la Vita): no sirve para aislar `95BA63BF`.
+
 ## Datos medidos
 
 - Juego (PC): dibuja a 640×360 y amplía; ~65 dibujos por fotograma en jungle, 29 archivos GLSL, vértices de 24 bytes desde memoria del cliente, destinos RGBA8, RG16F y RGBA16F con profundidad de 16 bits.
@@ -118,7 +132,7 @@ pwsh vita/construir.ps1 [-Capa]                                                 
 
 ## Arte del LiveArea (lo dio el usuario, 15-12)
 
-En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_press_start.png`, `fondo_criatura.png` y `fondo_laboratorio.png` (960×544: pic0 / bg / startup). Usarlas al montar `sce_sys/` del VPK final.
+En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_press_start.png`, `fondo_criatura.png` y `fondo_laboratorio.png` (960×544: pic0 / bg / startup). Montadas el 22-12 con `tools/livearea.py` (escribe `work/livearea/sce_sys`, fuera de git) y `vita/construir.ps1`, que las mete en la VPK si existen: icono -> icon0, portada -> pic0, laboratorio -> fondo, criatura -> boton de inicio. VPK `carrion_la1.vpk` (32,8 MiB), formato comprobado en el PC. **En la Vita (.75, 22-12):** instala bien y el icono se ve en la burbuja (`work/medidas/la1_p3.jpg`), sin reiniciar. `pic0` no aparecio en las 3 capturas del arranque: ya estaba el logo de vitaGL. El fondo y el boton de inicio **no se han visto**: tras tocar la burbuja con `touch swipe --panel front` el agente dejo de responder (ping y puerto 8847 abiertos, pero `system snapshot` y `screen capture` agotan el tiempo). Causa sin confirmar; no repetir ese toque a distancia. `system reboot` va sin `--yes`. Faltan las medidas de weapons y jungle con gl3/la1. Al reinstalar el mismo Title ID el menu ensena la LiveArea anterior hasta reiniciar la consola. `tools/convertir.py` (VPK de los usuarios) sigue sin arte.
 
 ## 15-12, 15:55: bloqueo A resuelto ✅ — el juego corre en la Vita (.61)
 
@@ -347,10 +361,18 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - Pruebas en paralelo en el PC: cada `arnes.exe` con su carpeta de trabajo, `CARRION_CAPA=1` y su `CARRION_USUARIO` (si no, chocan por `gamelog.txt`).
 - VitaLoaderRedux, vita-loader de IDA: cargan modulos de la Vita en Ghidra/IDA; aqui no aportan (el juego es un .exe de Windows x64, y de nuestro ELF ya tenemos fuentes y simbolos).
 
-## 22-12-2026: Vita3K (depuracion sin consola) — arranca hasta vitaGL y el emulador cae
+## [Vita3K] 22-12-2026: depuracion sin consola — arranca hasta vitaGL y el emulador cae
 - Vita3K del usuario en `E:\Vita3k` (v0.2.1 4190-fab6bfc7, octubre; su `config.yml` apunta a otro PC). **No se toca:** copia en `work/vita3k/emu` con `config.yml` propio (`pref-path` = `work\vita3k\fs\`, OpenGL, validacion/discord/actualizaciones apagados). Lanzar minimizado con `work/vita3k/lanza.ps1 -A @('--frontend','sdl','-r','CRRN00001') -S 120`; salida en `work/vita3k/salida.txt`, registro del juego en `work/vita3k/fs/ux0/data/carrion/registro.txt`.
 - FS emulado: firmware 3.74 instalado (`PSVUPDAT.PUP` oficial que dejo el usuario en Descargas, `--firmware`), `ur0:data/libshacccg.suprx` bajado de la .75 (3.407.920 bytes), `ux0:data/carrion` con `datos.tar`/`audio.tar`/`glsl.tar` de `work/datos_gog` (ya desempaquetados) y `juego/Carrion.exe` copiado de GOG. VPK instalado: carrion_gl3.
 - Lo que va: el VPK arranca, desempaqueta, carga Carrion.exe (118163 funciones), arranca el runtime y el GC, crea hilos (el nucleo 3 falla y cae a 0-2 como debe), carga libshacccg (LLE) y arranca vitaGL. Con `CARRION_PRUEBA=graficos CARRION_SHADER_RAPIDO=0` compilan los 29 shaders del juego.
 - Lo que falla: Vulkan cae al crear un bufer (`vma::Allocator::createBuffer: ErrorInitializationFailed`, GTX 1660 Ti): usar OpenGL. Con OpenGL, el emulador cae (EXCEPTION_ACCESS_VIOLATION, "DEP violation at address 0x0", del anfitrion) poco despues de arrancar vitaGL: en el juego, tras `vitaGL en marcha` o tras los thunks; en la prueba de graficos, al enlazar el primer programa. `vglMemFree` da 0 KiB en el emulador. Probado sin efecto: `memory-mapping: disabled` (cae antes), `cpu-opt: false` (se apaga a los 7 s), `CARRION_GLVRAM=64`. El gdbstub no ayuda (cae el proceso entero). LunaNights ve algo parecido con su juego vitaGL.
 - **Build reciente** (continuous v0.2.1 4713-187b09ede, `windows-latest.zip` 38.595.825 bytes de GitHub Vita3K/Vita3K, descargado con permiso; en `work/vita3k/emu2`, lanzar con `lanza.ps1 -Emu emu2`): llega mucho mas lejos. Carga jungle ("Loading level: jungle ... Done", 8,6 s), arranca el hilo de fisica, dibuja fotogramas (~7 fps al principio, sin valor como medida) y compila shaders con libshacccg (tambien con precision rapida). Se para siempre en el mismo sitio: tras compilar el shader de pixeles `95BA63BF` (dos texturas, mezcla de color simple; fuente en el registro con `CARRION_SHADER_VOLCAR=1`), al usarlo: el emulador cae (EXCEPTION_ACCESS_VIOLATION del anfitrion) o el hilo principal se queda colgado (con el volcado de fuentes activo). Igual con `spirv-shader: true` y con `high-accuracy: true`. Fallo del emulador con ese programa (en la Vita el mismo VPK va bien); sin seguir.
 - Uso posible ahora: probar arranque, carga de datos, runtime, GC y carga de nivel sin la consola (todo eso funciona en el emulador hasta ese shader). Nada de fps ni de imagen.
+
+## 22-12-2026: perfil nuevo del hilo principal en el PC (con las reescrituras)
+- Construccion: `python -I tools/perfil_c.py work/full_hojas10 work/full_perfil10`; `pc/compilar_pc.ps1 -Src work\full_perfil10 -Out work\arnes_perfil10 -Hilos 6 -Perfil` (~13 min); `pc/medir_nivel.ps1 -Nivel jungle -Fps 30 -Ventana 40:55 -Dir work\arnes_perfil10` (ventana oculta, GOG, `CARRION_USUARIO` propio, capa propia). `perfil_c.py` ya no instrumenta un `X64_ENTRY` sangrado (vía rapida de `m469060.c`: rompia la compilacion).
+- Las funciones reescritas a mano no llevan contadores de instrucciones: en este perfil salen mas baratas de lo que son. Cuenta instrucciones x64, no tiempo de la Vita: hay que confirmarlo con el muestreo en la consola.
+- Jungle (15 s, sin jugador): hilo principal 1,68 M instrucciones por fotograma (el 16-12 eran 4,1 M), fisica 0,64 M. Dibujo (`414190`) 58 %, actualizacion (`414060`) 42 %. `MathF.Max/Min` (`2743E0`/`278D00`) ya van en linea.
+- Propias mas altas sin reescribir: `4B0110` 4,6 % (171-248 llamadas, desde `545170`/`5447D0`, dibujo), `44B730` 3,8 %, `44AC90` 3,4 % (llama a `44B730`), `536EA0` 2,5 %, `57C8E0` 2,3 %, `8E84F0` 2,3 %, `443530` 1,9 % (un bucle de listas: no compensa). Ramas incluidas grandes: actualizacion de entidades `559230` 16,5 %, `CE6030` 12 % (bajo `66ED10`), `586F20` 9,8 %, `4058F0` 9,5 %, `62C600` 8,6 %.
+- **`44B730` reescrita** (`tools/manual/m44B730.c`, bit 128 de `CARRION_SIN_MANUAL`): rayo contra los segmentos fijos, con sus hojas `6645F0` (caja) y `664B90` (corte) en nativo. Va entera la traducida si hay bucle de cuerpos (mascara & `0xFFFFFFFFFFF7EFEE`) o si la lista de impactos podria crecer. El impacto guarda la referencia a nulo sin barrera (guardar nulo no marca tarjetas). **PC** (`work/arnes_cm`, `X64_COMPRUEBA_MANUAL`, jungle 75 s): 200.000 llamadas nativas, 30.899 impactos, **0 distintas**. VPK `work/vita/carrion_r44b.vpk` (gl3 + LiveArea + esta). **Sin medir en la Vita.**
+- **Descartadas** por ahora: `44AC90` (recorre la rejilla y llama a `44B730` en cada casilla; esa llamada puede ir por la traducida y reservar, y el GC mueve objetos: habria que guardar sus punteros en la pila del invitado y recargarlos) y `4B0110` (dibujo: llama a siete funciones, tres veces cada una; su coste propio es poco).

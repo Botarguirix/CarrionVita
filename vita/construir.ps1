@@ -24,5 +24,8 @@ if (-not $hecho) { "[error] velf"; exit 1 }
 & arm-vita-eabi-size "$O\$n.elf"
 & vita-make-fself -c -a 0x2808000000000000 "$O\$n.velf" "$O\eboot.bin"; if ($LASTEXITCODE) { "[error] fself"; exit 1 }
 & vita-mksfoex -s APP_VER=00.01 -s TITLE_ID=CRRN00001 -d ATTRIBUTE2=12 "Carrion (pruebas)" "$O\param.sfo"
-& vita-pack-vpk -s "$O\param.sfo" -b "$O\eboot.bin" "$O\$n.vpk"; if ($LASTEXITCODE) { "[error] vpk"; exit 1 }
+# LiveArea: solo si existe el arte privado (tools/livearea.py lo crea en work\livearea\sce_sys)
+$la = @(); $A = "$P\work\livearea\sce_sys"
+if (-not $Capa -and (Test-Path "$A\icon0.png")) { foreach ($x in "icon0.png", "pic0.png", "livearea/contents/bg.png", "livearea/contents/startup.png", "livearea/contents/template.xml") { $la += "-a", "$A/$x=sce_sys/$x" } }
+& vita-pack-vpk -s "$O\param.sfo" -b "$O\eboot.bin" @la "$O\$n.vpk"; if ($LASTEXITCODE) { "[error] vpk"; exit 1 }
 "[construir] $n.vpk {0:N1} MiB" -f ((Get-Item "$O\$n.vpk").Length / 1MB)
