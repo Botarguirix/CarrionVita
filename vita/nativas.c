@@ -173,7 +173,16 @@ N(g_ShaderSource) {
     char *b = calloc(1, n); for (uint32_t i = 0; i < (uint32_t)rdx; i++) strncat(b, P(M64(r8 + 8 * i)), r9 && (int)M32(r9 + 4 * i) >= 0 ? M32(r9 + 4 * i) : n);
     free(g_fuente[rcx & 511]); g_fuente[rcx & 511] = b; return 0;
 }
-N(g_CompileShader) { uint32_t i = rcx & 511; if (g_fuente[i]) { shader_compila((GLuint)rcx, g_fuente[i]); free(g_fuente[i]); g_fuente[i] = NULL; } return 0; }
+/* CARRION_RESPLANDOR: la cadena de desenfoque de la iluminacion (en jungle 5 pasadas: 280x168 -> 1/2 -> 1/4 -> 1/2 -> 280x168, cada una
+   una escena de vitaGL). El sombreador 019 del juego la MEZCLA con la luz (no la suma): dejarla en negro oscurece la escena, asi que
+   no se quita entera. 1 = como el juego; 0 (por defecto desde el 22-12, lab 28 -> 36 fps) = solo la primera pasada (ya desenfoca a tamano completo; 4 escenas menos, halo mas corto);
+   2 = la cadena entera un fotograma si y otro no (la luz va un fotograma tarde). El sombreador se reconoce por su fuente (9 lecturas
+   en cruz, constante 0.03125); los destinos, por haber dibujado con el. */
+static uint8_t g_sh_desenf[512], g_prog_desenf[512], g_vfb_desenf[512]; static int g_res_modo = -1, g_res_n, g_res_salta; static unsigned g_res_fot, g_res_saltadas;
+static int res_modo(void) { if (g_res_modo < 0) { char b[8]; g_res_modo = os_entorno("CARRION_RESPLANDOR", b, sizeof b) > 0 ? atoi(b) : 0; if (g_res_modo < 0 || g_res_modo > 2) g_res_modo = 0; bench_log("[gl] resplandor: modo %d\n", g_res_modo); } return g_res_modo; }
+N(g_CompileShader) { uint32_t i = rcx & 511;
+    if (g_fuente[i]) { int n = 0; for (const char *q = g_fuente[i]; (q = strstr(q, "texture2D(")); q++) n++; g_sh_desenf[i] = n == 9 && strstr(g_fuente[i], "0.03125") && strstr(g_fuente[i], "vec4(6.0"); if (g_sh_desenf[i]) bench_log("[gl] sombreador %u: desenfoque de la iluminacion\n", (unsigned)rcx); }
+    if (g_fuente[i]) { shader_compila((GLuint)rcx, g_fuente[i]); free(g_fuente[i]); g_fuente[i] = NULL; } return 0; }
 N(g_GetShaderiv) { if ((uint32_t)rdx == GL_COMPILE_STATUS) M32(r8) = g_ok[rcx & 511]; else M32(r8) = 0; return 0; }
 N(g_GetShaderInfoLog) { strcpy(g_shlog, "ver registro.txt"); if (r8) M32(r8) = 16; if (r9 && (int)rdx > 17) strcpy(P(r9), g_shlog); return 0; }
 N(g_LinkProgram) { if ((uint32_t)rcx == g_ce_prog) g_ce_prog = 0xFFFFFFFFu; glLinkProgram((GLuint)rcx); fallo_gl("glLinkProgram"); glchk("glLinkProgram", rcx, rdx, r8); return 0; }
@@ -275,7 +284,7 @@ N(g_GenRenderbuffers) { glGenRenderbuffers((GLsizei)rcx, P(rdx)); glchk("glGenRe
 N(g_DeleteRenderbuffers) { glDeleteRenderbuffers((GLsizei)rcx, P(rdx)); glchk("glDeleteRenderbuffers", rcx, rdx, r8); return 0; }
 N(g_GenBuffers) { glGenBuffers((GLsizei)rcx, P(rdx)); glchk("glGenBuffers", rcx, rdx, r8); return 0; }
 N(g_DeleteBuffers) { glDeleteBuffers((GLsizei)rcx, P(rdx)); glchk("glDeleteBuffers", rcx, rdx, r8); return 0; }
-N(g_BindFramebuffer) { if (g_traza) traza_destino((uint32_t)rdx < NVFB ? (int)rdx : 0); g_vcur = (uint32_t)rdx < NVFB ? (int)rdx : 0; if (!g_vcur) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_rcur = -1; } else vfb_real(); glchk("glBindFramebuffer", rcx, rdx, r8); return 0; }
+N(g_BindFramebuffer) { if (g_traza) traza_destino((uint32_t)rdx < NVFB ? (int)rdx : 0); g_vcur = (uint32_t)rdx < NVFB ? (int)rdx : 0; g_res_salta = 0; if (g_vcur && g_vfb_desenf[g_vcur] && res_modo() != 1) { g_res_n++; g_res_salta = g_res_modo == 0 ? g_res_n >= 2 : (g_res_fot & 1); g_res_saltadas += g_res_salta; } if (!g_vcur) { glBindFramebuffer(GL_FRAMEBUFFER, 0); g_rcur = -1; } else vfb_real(); glchk("glBindFramebuffer", rcx, rdx, r8); return 0; }
 N(g_BindRenderbuffer) { glBindRenderbuffer((GLenum)rcx, (GLuint)rdx); glchk("glBindRenderbuffer", rcx, rdx, r8); return 0; }
 N(g_BindBuffer) { glBindBuffer((GLenum)rcx, (GLuint)rdx); glchk("glBindBuffer", rcx, rdx, r8); return 0; }
 N(g_BufferData) { glBufferData((GLenum)rcx, (GLsizei)rdx, P(r8), (GLenum)r9); fallo_gl("glBufferData"); glchk("glBufferData", rcx, rdx, r8); return 0; }
@@ -290,9 +299,10 @@ N(g_Disable) { uint32_t c = (uint32_t)rcx; int k = ce_cap(c); if (k >= 0) { if (
 N(g_BlendFuncSeparate) { uint32_t v[4] = { (uint32_t)rcx, (uint32_t)rdx, (uint32_t)r8, (uint32_t)r9 }; if (g_ce_bfok && !memcmp(v, g_ce_bf, sizeof v)) return 0; memcpy(g_ce_bf, v, sizeof v); g_ce_bfok = 1; glBlendFuncSeparate((GLenum)rcx, (GLenum)rdx, (GLenum)r8, (GLenum)r9); glchk("glBlendFuncSeparate", rcx, rdx, r8); return 0; }
 N(g_BlendEquationSeparate) { glBlendEquationSeparate((GLenum)rcx, (GLenum)rdx); glchk("glBlendEquationSeparate", rcx, rdx, r8); return 0; }
 N(g_BlendColor) { return 0; }
-N(g_ColorMask) { glColorMask(rcx & 1, rdx & 1, r8 & 1, r9 & 1); glchk("glColorMask", rcx, rdx, r8); return 0; }
+static GLboolean g_cm[4] = {1, 1, 1, 1}, g_dm = 1; static GLuint g_sm = 0xFFFFFFFFu; static GLint g_sc[4]; static float g_cc[4]; static double g_cdv = 1; static GLint g_csv;
+N(g_ColorMask) { g_cm[0] = rcx & 1; g_cm[1] = rdx & 1; g_cm[2] = r8 & 1; g_cm[3] = r9 & 1; glColorMask(rcx & 1, rdx & 1, r8 & 1, r9 & 1); glchk("glColorMask", rcx, rdx, r8); return 0; }
 N(g_DepthFunc) { glDepthFunc((GLenum)rcx); glchk("glDepthFunc", rcx, rdx, r8); return 0; }
-N(g_DepthMask) { glDepthMask(rcx & 1); glchk("glDepthMask", rcx, rdx, r8); return 0; }
+N(g_DepthMask) { g_dm = rcx & 1; glDepthMask(rcx & 1); glchk("glDepthMask", rcx, rdx, r8); return 0; }
 N(g_DepthRange) { glDepthRangef((float)xa0, (float)xa1); glchk("glDepthRange", rcx, rdx, r8); return 0; }
 N(g_DepthRangef) { glDepthRangef(fl(xa0), fl(xa1)); glchk("glDepthRangef", rcx, rdx, r8); return 0; }
 N(g_CullFace) { glCullFace((GLenum)rcx); glchk("glCullFace", rcx, rdx, r8); return 0; }
@@ -302,20 +312,53 @@ N(g_StencilFunc) { glStencilFunc((GLenum)rcx, (GLint)rdx, (GLuint)r8); glchk("gl
 N(g_StencilFuncSeparate) { glStencilFuncSeparate((GLenum)rcx, (GLenum)rdx, (GLint)r8, (GLuint)r9); glchk("glStencilFuncSeparate", rcx, rdx, r8); return 0; }
 N(g_StencilOp) { glStencilOp((GLenum)rcx, (GLenum)rdx, (GLenum)r8); glchk("glStencilOp", rcx, rdx, r8); return 0; }
 N(g_StencilOpSeparate) { glStencilOpSeparate((GLenum)rcx, (GLenum)rdx, (GLenum)r8, (GLenum)r9); glchk("glStencilOpSeparate", rcx, rdx, r8); return 0; }
-N(g_StencilMask) { glStencilMask((GLuint)rcx); glchk("glStencilMask", rcx, rdx, r8); return 0; }
+N(g_StencilMask) { g_sm = (GLuint)rcx; glStencilMask((GLuint)rcx); glchk("glStencilMask", rcx, rdx, r8); return 0; }
 N(g_Viewport) { glViewport((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9); glchk("glViewport", rcx, rdx, r8); return 0; }
-N(g_Scissor) { glScissor((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9); glchk("glScissor", rcx, rdx, r8); return 0; }
-N(g_ClearColor) { glClearColor(fl(xa0), fl(xa1), fl(xa2), fl(xa3)); glchk("glClearColor", rcx, rdx, r8); return 0; }
-N(g_ClearDepth) { glClearDepth(xa0); glchk("glClearDepth", rcx, rdx, r8); return 0; }
-N(g_ClearStencil) { glClearStencil((GLint)rcx); glchk("glClearStencil", rcx, rdx, r8); return 0; }
-N(g_Clear) { glClear((GLbitfield)rcx); glchk("glClear", rcx, rdx, r8); return 0; }
+N(g_Scissor) { g_sc[0] = (GLint)rcx; g_sc[1] = (GLint)rdx; g_sc[2] = (GLint)r8; g_sc[3] = (GLint)r9; glScissor((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9); glchk("glScissor", rcx, rdx, r8); return 0; }
+N(g_ClearColor) { g_cc[0] = fl(xa0); g_cc[1] = fl(xa1); g_cc[2] = fl(xa2); g_cc[3] = fl(xa3); glClearColor(fl(xa0), fl(xa1), fl(xa2), fl(xa3)); glchk("glClearColor", rcx, rdx, r8); return 0; }
+N(g_ClearDepth) { g_cdv = xa0; glClearDepth(xa0); glchk("glClearDepth", rcx, rdx, r8); return 0; }
+N(g_ClearStencil) { g_csv = (GLint)rcx; glClearStencil((GLint)rcx); glchk("glClearStencil", rcx, rdx, r8); return 0; }
+/* Borrado diferido de la pantalla (CARRION_BORRADO_DIFERIDO, 1 por defecto; 0 = como antes). En jungle el juego borra el destino 0
+   al empezar el fotograma, no dibuja en el y al final lo vuelve a borrar entero: en vitaGL cada borrado abre una escena, asi que el
+   primero era una escena vacia por fotograma (medido el 21-12: 18 borrados por fotograma, 1,8 ms). El borrado del destino 0 se guarda
+   con el estado que lo afecta y se hace de verdad antes del primer dibujo, lectura o intercambio; si antes llega otro borrado del
+   destino 0 que lo cubre entero (sin tijera, mascaras abiertas), el primero no se hace. La imagen es la misma. */
+static struct { int on; GLbitfield m; float c[4]; double d; GLint s; GLboolean tij, cm[4], dm; GLuint sm; GLint sc[4]; } g_cp;
+static int g_cp_modo = -1; static unsigned g_cp_ahorro;
+static void cp_vacia(void) {
+    if (!g_cp.on) return; g_cp.on = 0; int otro = g_vcur != 0; if (otro) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    GLboolean tij = glIsEnabled(GL_SCISSOR_TEST);
+    if (tij != g_cp.tij) { if (g_cp.tij) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST); }
+    if (g_cp.tij) glScissor(g_cp.sc[0], g_cp.sc[1], g_cp.sc[2], g_cp.sc[3]);
+    glColorMask(g_cp.cm[0], g_cp.cm[1], g_cp.cm[2], g_cp.cm[3]); glDepthMask(g_cp.dm); glStencilMask(g_cp.sm);
+    glClearColor(g_cp.c[0], g_cp.c[1], g_cp.c[2], g_cp.c[3]); glClearDepth(g_cp.d); glClearStencil(g_cp.s);
+    glClear(g_cp.m);
+    glClearColor(g_cc[0], g_cc[1], g_cc[2], g_cc[3]); glClearDepth(g_cdv); glClearStencil(g_csv);
+    glColorMask(g_cm[0], g_cm[1], g_cm[2], g_cm[3]); glDepthMask(g_dm); glStencilMask(g_sm);
+    if (g_cp.tij) glScissor(g_sc[0], g_sc[1], g_sc[2], g_sc[3]);
+    if (tij != g_cp.tij) { if (tij) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST); }
+    if (otro) { g_rcur = -1; vfb_real(); }
+}
+N(g_Clear) {
+    if (g_res_salta) return 0; GLbitfield m = (GLbitfield)rcx;
+    if (g_cp_modo < 0) { char b[8]; g_cp_modo = !(os_entorno("CARRION_BORRADO_DIFERIDO", b, sizeof b) > 0 && b[0] == '0'); }
+    if (!g_cp_modo || g_vcur || g_traza) { glClear(m); glchk("glClear", rcx, rdx, r8); return 0; }
+    GLboolean tij = glIsEnabled(GL_SCISSOR_TEST);
+    if (g_cp.on) {
+        int cubre = (m & g_cp.m) == g_cp.m && !tij && (!(m & GL_COLOR_BUFFER_BIT) || (g_cm[0] && g_cm[1] && g_cm[2] && g_cm[3]))
+                 && (!(m & GL_DEPTH_BUFFER_BIT) || g_dm) && (!(m & GL_STENCIL_BUFFER_BIT) || (g_sm & 0xFF) == 0xFF);
+        if (cubre) { g_cp.on = 0; g_cp_ahorro++; } else cp_vacia();
+    }
+    g_cp.on = 1; g_cp.m = m; memcpy(g_cp.c, g_cc, sizeof g_cc); g_cp.d = g_cdv; g_cp.s = g_csv; g_cp.tij = tij; memcpy(g_cp.sc, g_sc, sizeof g_sc);
+    memcpy(g_cp.cm, g_cm, sizeof g_cm); g_cp.dm = g_dm; g_cp.sm = g_sm; return 0;
+}
 N(g_Finish) { glFinish(); glchk("glFinish", rcx, rdx, r8); return 0; }
 N(g_Flush) { glFlush(); glchk("glFlush", rcx, rdx, r8); return 0; }
 N(g_GetError) { return glGetError(); }
 N(g_PixelStorei) { if (((uint32_t)rcx == GL_UNPACK_ALIGNMENT || (uint32_t)rcx == GL_PACK_ALIGNMENT) && (uint32_t)rdx == 4) return 0;   /* 4 es lo de siempre; vitaGL no admite el parametro */
     glPixelStorei((GLenum)rcx, (GLint)rdx); glchk("glPixelStorei", rcx, rdx, r8); return 0; }
 N(g_CreateProgram) { return glCreateProgram(); }
-N(g_AttachShader) { if (volcar_sh()) bench_log("[fuente] programa %u lleva el shader %u\n", (unsigned)rcx, (unsigned)rdx); glAttachShader((GLuint)rcx, (GLuint)rdx); glchk("glAttachShader", rcx, rdx, r8); return 0; }
+N(g_AttachShader) { if (g_sh_desenf[rdx & 511]) g_prog_desenf[rcx & 511] = 1; if (volcar_sh()) bench_log("[fuente] programa %u lleva el shader %u\n", (unsigned)rcx, (unsigned)rdx); glAttachShader((GLuint)rcx, (GLuint)rdx); glchk("glAttachShader", rcx, rdx, r8); return 0; }
 N(g_DeleteShader) { glDeleteShader((GLuint)rcx); glchk("glDeleteShader", rcx, rdx, r8); return 0; }
 N(g_DeleteProgram) { g_ce_prog = 0xFFFFFFFFu; glDeleteProgram((GLuint)rcx); glchk("glDeleteProgram", rcx, rdx, r8); return 0; }
 N(g_GetProgramiv) { GLint v = 0; glGetProgramiv((GLuint)rcx, (GLenum)rdx, &v); M32(r8) = (uint32_t)v; glchk("glGetProgramiv", rcx, rdx, r8); return 0; }
@@ -327,18 +370,19 @@ N(g_DisableVertexAttribArray) { glDisableVertexAttribArray((GLuint)rcx); glchk("
 N(g_VertexAttribPointer) { glVertexAttribPointer((GLuint)rcx, (GLint)rdx, (GLenum)r8, r9 & 1, (GLsizei)PILA(4), P(PILA(5))); glchk("glVertexAttribPointer", rcx, rdx, r8); return 0; }
 N(g_VertexAttribDivisor) { if (rdx) glVertexAttribDivisor((GLuint)rcx, (GLuint)rdx); glchk("glVertexAttribDivisor", rcx, rdx, r8); return 0; }
 static unsigned g_dibujos, g_vertices;
-N(g_DrawArrays) { if (g_traza) traza_dibujo("arrays", (unsigned)r8); g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); if (g_glchk) fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
-N(g_DrawElements) { if (g_traza) traza_dibujo("elementos", (unsigned)rdx); g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); if (g_glchk) fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
+N(g_DrawArrays) { if (g_res_salta) return 0; if (g_vcur && g_ce_prog < 512 && g_prog_desenf[g_ce_prog]) g_vfb_desenf[g_vcur] = 1; if (g_cp.on && !g_vcur) cp_vacia(); if (g_traza) traza_dibujo("arrays", (unsigned)r8); g_dibujos++; g_vertices += (unsigned)r8; glDrawArrays((GLenum)rcx, (GLint)rdx, (GLsizei)r8); if (g_glchk) fallo_gl("glDrawArrays"); glchk("glDrawArrays", rcx, rdx, r8); return 0; }
+N(g_DrawElements) { if (g_res_salta) return 0; if (g_vcur && g_ce_prog < 512 && g_prog_desenf[g_ce_prog]) g_vfb_desenf[g_vcur] = 1; if (g_cp.on && !g_vcur) cp_vacia(); if (g_traza) traza_dibujo("elementos", (unsigned)rdx); g_dibujos++; g_vertices += (unsigned)rdx; glDrawElements((GLenum)rcx, (GLsizei)rdx, (GLenum)r8, P(r9)); if (g_glchk) fallo_gl("glDrawElements"); glchk("glDrawElements", rcx, rdx, r8); return 0; }
 N(g_DrawBuffers) { if ((uint32_t)rcx > 1) { static int n; if (!n++) bench_log("[gl] pide %d destinos a la vez: solo se dibuja en el primero\n", (int)rcx); } return 0; }
-N(g_ReadPixels) { glReadPixels((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9, (GLenum)PILA(4), (GLenum)PILA(5), P(PILA(6))); glchk("glReadPixels", rcx, rdx, r8); return 0; }
-N(g_BlitFramebuffer) { glBlitFramebuffer((GLint)rcx, (GLint)rdx, (GLint)r8, (GLint)r9, (GLint)PILA(4), (GLint)PILA(5), (GLint)PILA(6), (GLint)PILA(7), (GLbitfield)PILA(8), (GLenum)PILA(9)); glchk("glBlitFramebuffer", rcx, rdx, r8); return 0; }
+N(g_ReadPixels) { cp_vacia(); glReadPixels((GLint)rcx, (GLint)rdx, (GLsizei)r8, (GLsizei)r9, (GLenum)PILA(4), (GLenum)PILA(5), P(PILA(6))); glchk("glReadPixels", rcx, rdx, r8); return 0; }
+N(g_BlitFramebuffer) { cp_vacia(); glBlitFramebuffer((GLint)rcx, (GLint)rdx, (GLint)r8, (GLint)r9, (GLint)PILA(4), (GLint)PILA(5), (GLint)PILA(6), (GLint)PILA(7), (GLbitfield)PILA(8), (GLenum)PILA(9)); glchk("glBlitFramebuffer", rcx, rdx, r8); return 0; }
 N(g_GenerateMipmap) { glGenerateMipmap((GLenum)rcx); glchk("glGenerateMipmap", rcx, rdx, r8); return 0; }
 /* --- fin de fotograma y medidas --- */
 N(s_presenta) {
     static uint64_t t0, peor, ult, enswap; static unsigned n, tot; static int avisado; uint64_t t = ahora();
     if (!avisado) { avisado = 1; bench_log("[hito] primer fotograma a los %u ms\n", (unsigned)(t / 1000)); }
     if (g_traza) traza_fin("salida, antes del intercambio");
-    vglSwapBuffers(GL_FALSE); uint64_t f = ahora();
+    cp_vacia(); g_res_n = 0; g_res_fot++; vglSwapBuffers(GL_FALSE); uint64_t f = ahora();
+    { static unsigned nf; if (++nf == 600) bench_log("[gl] borrado diferido %s: %u borrados de pantalla evitados en 600 fotogramas\n", g_cp_modo > 0 ? "encendido" : "apagado", g_cp_ahorro); if (nf == 600) bench_log("[gl] resplandor modo %d: %u pasadas omitidas en 600 fotogramas\n", res_modo(), g_res_saltadas); }
     { static int ini; if (!ini) { char b[16]; ini = 1; if (os_entorno("CARRION_TRAZA_GL", b, sizeof b) > 0) g_traza_fot = atoi(b); }
       if (g_traza_fot >= 0 && tot + 1 >= (unsigned)g_traza_fot && tot + 1 < (unsigned)g_traza_fot + 3) { glFinish(); g_traza = 1; g_traza_t = ahora(); g_traza_d = g_traza_v = 0; TZ("[traza] ---- fotograma %u ----\n", tot + 1); }
       else { if (g_traza) { for (char *q = g_tz; *q;) { char *e = strchr(q, '\n'); if (!e) break; *e = 0; bench_log("%s\n", q); q = e + 1; } g_tzn = 0; g_tz[0] = 0; } g_traza = 0; } } enswap += f - t; if (ult && f - ult > peor) peor = f - ult;
