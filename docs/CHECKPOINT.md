@@ -295,3 +295,33 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - `CONVERTIR.bat` -> `tools/convertir.py`: de la copia de GOG saca `work/para_la_vita/` (VPK y datos). Todo en Windows, sin WSL: el desensamblado de binutils de MSYS2 es identico al de WSL. Rechaza la copia de Steam (`steam_api64.dll`) y cualquier `Carrion.exe` con otro SHA-256.
 - Es la cadena de siempre con las rutas sueltas; `vita/construir.ps1` sigue para el trabajo diario. **Si cambian las opciones de compilacion, las librerias o los fuentes de uno, cambiar los dos.**
 - Notas y pasos del release: [PUBLICAR.md](PUBLICAR.md). La VPK generada nunca se adjunta: lleva codigo del juego.
+
+## 21-12-2026 (2): `4439F0` reescrita a mano
+- `tools/manual/m4439F0.c`: el bucle de cuerpos hacia cuatro llamadas virtuales por cuerpo (`468AF0`, `468D20`, `468690`, `468B50`). Para `SinglePointBody` van seguidas en linea; `45D620` solo si cambia de casillas; los demas tipos por sus virtuales. Pide a la cache los cuerpos siguientes. `CARRION_SIN_MANUAL=32` vuelve a la traducida.
+- **PC, bit a bit, cuerpo a cuerpo:** jungle (quieta y con paseo), weapons y water, 0 distintos (mas de 12 M de cuerpos). Modo normal (sin comprobacion, `work/arnes_norm`): jungle y weapons con paseo, 80 s, 0 fallos.
+- Por llamada en jungle: ~1000 cuerpos (97 % por el camino rapido), ~9 cambian de casilla, ~1200 restricciones: `450530` 928, `454660` 166, `452F60` 97, `455930` 11; `45F420` (PlatformerBody) 23 cuerpos. En water: `454660` 271, `450530` 102.
+- VPK: `work/vita/carrion_fis7.vpk`. Instalada en la Vita y medida (jungle, 135 s por pasada, criatura quieta, sin espera al refresco, **CPU a 500 MHz**, no 444: no comparar con las tablas de antes), 0 excepciones:
+  | Pasada | fps estables | dibujos |
+  |---|---|---|
+  | nueva 1 | 26,5-26,7 | 64 (otra escena) |
+  | antigua 1 (`CARRION_SIN_MANUAL=32`) | 24,8-25,1 | 73 |
+  | antigua 2 | 25,1-25,6 | 73 |
+  | nueva 2 | 26,1-26,3 | 73 |
+  | nueva, ajustes normales | 26,2-26,6 | 73 |
+  Ganancia: ~+1 fps (~4 %).
+- **`454660` (MalleableDistanceJoint) y `452F60` (FuzzyAngleJoint) reescritas** (`tools/manual/`); `4439F0` las llama directas. `CARRION_SIN_MANUAL=64` vuelve a las traducidas (96 = las tres). PC, bit a bit: `454660` 2,5 M llamadas (jungle, weapons, water) y `452F60` 300 000 (jungle), 0 distintas; modo normal jungle 95 s, 0 fallos. `454660` pesa sobre todo en weapons (~520 por paso). VPK `work/vita/carrion_fis8.vpk`: **sin instalar ni medir en la Vita**.
+- **fis8 en la .75 (21-12, 16:04-16:45, CPU 500 MHz, sin espera al refresco, 120 s por pasada, criatura quieta):** sin diferencia medible entre nuevas y antiguas (`CARRION_SIN_MANUAL=64`).
+  | Pasada | jungle | weapons |
+  |---|---|---|
+  | nuevas | 26,1-26,6 / 26,1-26,6 | 28,3-28,5 / 28,4-28,5 |
+  | antiguas | 25,3-25,8 / 26,0-26,5 | (se corto en la carga) / 28,3-28,4 |
+  Se quedan (no empeoran y en el PC son identicas bit a bit), pero no dan fps: con la criatura quieta pesan poco.
+- **Muestreo del hilo principal con fis8** (`work/full_muestra10` actualizada con los 7 .c de `full_hojas9`, VPK `work/vita/carrion_muestra11.vpk`, `registro_163128`, `CARRION_MUESTRA=99:60`, 22,7 fps por el coste del muestreo): espera al hilo de fisica `74524` **16,3 %** (antes 19,2), `4439F0` 5,8 (ya con los cuerpos en linea), stubs de GL `C3xxxx` ~10 (C3E7A0 4,6, C3F240 2,0, C3F2B0 1,4, C42390 0,9...), `443530` 3,4, `450530` 2,7, `536EA0` 1,8, rayos `44AC90`+`44B730` 3,2, `403890` 1,5, `437120` 1,2, `9DF0A0`+`9DEF80` 2,2; `454660` 0,6. El resto, por debajo del 1 %.
+- **Cierres en la carga (2 de 14 pasadas el 21-12):** `WA1` (weapons, registro_161643: el registro se corta a los ~25 s, sin volcado) y el muestreo del hilo 3 (jungle, registro_163938: carga lentisima con tirones de 2-4 s, registro hasta ~55 s). Este ultimo dejo volcado (`work/medidas/volcados/psp2core-1797892864-...`; leer con `PATH=/c/vitasdk/bin:$PATH python -I tools/vita_core.py <volcado> work/vita/carrion.elf`, el ELF de muestra11): hilo principal, causa `0x30004`, pc en `f_503F0+0x1A6`, r0=0x88C00000; pila `f_47030`, `f_3E770`, `f_37520`, `f_3F810`, `f_3F6E0`, `f_3B250`, `f_470E0`, `f_74360`... (RVA bajas: el runtime de CoreRT, probablemente el GC). No es la fisica nueva (paso con nuevas y con antiguas). Parece el mismo cierre del GC visto en el PC: siguiente tarea de estabilidad.
+- **Causa del cierre (21-12, PC):** en el PC se reproduce a voluntad con el GC forzado (`CARRION_GCSEG=8 CARRION_GEN0=256`, `work/repite_gc_estres.ps1`): 13 de 16 cargas de jungle (sin forzar, 0 de 32). Arnes de diagnostico `work/arnes_gc` (objetos de `arnes_norm` + `work/full_gc/p01/t0003.c` con `gc_hueco_malo` en `f_503F0`: imprime el hueco y las vueltas cercanas; `tools/rva_fun.py` las pasa a funciones). El hueco con 1 es el `push rdi` del prologo de `f_536180`, llamada desde `f_536230+0xBB`: alli `rdi` es el 2.o argumento (un objeto) que el JIT da por vivo en la llamada, pero nuestro analisis lo da por muerto (no se lee despues) y no lo copiaba a `g_cs[3]`; `fa_536180` empujaba el `g_cs[3]` viejo (1). La regla del 17-12 (guardar tambien los conservados cambiados) solo se aplicaba en funciones con llamadas limpias. Parche a mano de esa llamada: 0 de 8 con el GC forzado.
+- **Arreglo:** `x64c.py`, `X64C_SUCIOS` (por defecto 1): en todas las funciones, cada llamada con `@CSPILL@` guarda los conservados vivos y los cambiados desde el ultimo guardado (`sucios_cs`). `X64C_SUCIOS=0` = como antes. Retraduccion en `work/cadena10.sh` -> `work/full` y `work/full_hojas10` (+54 000 guardados en g_cs, +3 %; codigo ARM 70,1 MB).
+- **PC con el arreglo** (`work/arnes_10`, GC forzado): jungle 0 de 12 cargas (antes 13 de 16), weapons 0 de 9, water 0 de 9.
+- **Vita con el arreglo** (`work/vita/carrion_fis9.vpk`, instalada en la .75, 21-12 18:34-18:48): jungle con `CARRION_GEN0=256` dos veces (90 s, aun cargando: con el GC forzado la carga es muy lenta, pero pasa la parte donde caia), weapons con `CARRION_GEN0=256` (carga y juega a 28,3 fps), 0 excepciones y sin cierres; jungle normal 25,8-26,3 fps (fis8: 26,1-26,6; el coste de los guardados es pequeno). En la Vita el cierre salia 2 de 14 sin forzar: 4 pasadas no bastan para descartarlo alli; la prueba fuerte es la del PC.
+- Siguiente: para fps, el hilo de fisica (el principal le espera un 16 %: muestrearlo, el indice no es fijo) y el coste de GL/dibujo (~10 % en stubs).
+- Pruebas en paralelo en el PC: cada `arnes.exe` con su carpeta de trabajo, `CARRION_CAPA=1` y su `CARRION_USUARIO` (si no, chocan por `gamelog.txt`).
+- VitaLoaderRedux, vita-loader de IDA: cargan modulos de la Vita en Ghidra/IDA; aqui no aportan (el juego es un .exe de Windows x64, y de nuestro ELF ya tenemos fuentes y simbolos).

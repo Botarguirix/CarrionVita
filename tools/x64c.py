@@ -500,6 +500,11 @@ class Fn:
         spill = " ".join("g_cs[%d]=%s;" % (i, r) for i, r in enumerate(CALLEE) if r in self.used)
         live_in, live_out = liveness(self)
         suc = sucios_cs(self, body) if getattr(self, "tiene_limpia", False) else None
+        # 21-12: tambien sin llamadas limpias. El GC lee los conservados de los marcos (lo que empuja el llamado, de g_cs)
+        # con la vida que les da el JIT, que puede ir mas alla de la nuestra: f_536230 cambia rdi (argumento) y no lo vuelve
+        # a leer tras llamar a 536180, que puede llegar al GC; sin guardarlo, 536180 empujaba el rdi viejo (1) y el GC caia
+        # en 503F0 leyendo la direccion 1 (cierre en la carga, Vita y PC). Aqui se guarda todo conservado cambiado.
+        suc_gc = suc if suc is not None else (sucios_cs(self, body) if X64C_SUCIOS else None)
         nb = []
         for k_, (a_, c) in enumerate(body):
             if "@CSPILLALL@" in c:
@@ -513,10 +518,10 @@ class Fn:
                 # camino rapido de base_estatica: con llamadas limpias en la funcion hay que dejar g_cs al dia como en @CSPILL@
                 lv = [r for r in CALLEE if r in self.used and (live_out[k_] | suc[k_]) >> RIDX[r] & 1] if suc is not None else []
                 c = c.replace("@CSPILLB@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
-            if "@CSPILL@" in c and suc is not None:
+            if "@CSPILL@" in c and suc_gc is not None:
                 # con llamadas limpias en la funcion, g_cs no se refresca en ellas: aqui se guardan tambien los conservados
                 # modificados desde el ultimo guardado (el GC puede darlos por vivos aunque nuestro analisis no: this...)
-                lv = [r for r in CALLEE if r in self.used and (live_out[k_] | suc[k_]) >> RIDX[r] & 1]
+                lv = [r for r in CALLEE if r in self.used and (live_out[k_] | suc_gc[k_]) >> RIDX[r] & 1]
                 c = c.replace("@CSPILL@", " ".join("g_cs[%d]=%s;" % (CALLEE.index(r), r) for r in lv))
                 lv = [r for r in CALLEE if r in self.used and live_out[k_] >> RIDX[r] & 1]
                 c = c.replace("@CFILL@", " ".join("%s=g_cs[%d];" % (r, CALLEE.index(r)) for r in lv))
@@ -1608,6 +1613,7 @@ def intrinsic(pe, b):
 
 
 EPOCA = bool(os.environ.get("X64C_EPOCA"))
+X64C_SUCIOS = os.environ.get("X64C_SUCIOS", "1") != "0"   # 21-12: guardar en g_cs los conservados cambiados en cada llamada (cierre del GC); 0 = como antes
 NO_FUSION = bool(os.environ.get("X64C_SIN_FUSION"))   # sin fundir cmp/test con el salto (para comparar)
 NO_FUSION_MOV = bool(os.environ.get("X64C_SIN_FUSION_MOV"))   # sin saltarse mov entre el cmp/test y el salto
 NO_TRANSP = bool(os.environ.get("X64C_SIN_TRANSP"))   # llamadas a funciones que no tocan xmm: x0 no pasa por g_x[0]
