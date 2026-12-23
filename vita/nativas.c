@@ -181,6 +181,7 @@ N(g_ShaderSource) {
 static uint8_t g_sh_desenf[512], g_prog_desenf[512], g_vfb_desenf[512]; static int g_res_modo = -1, g_res_n, g_res_salta; static unsigned g_res_fot, g_res_saltadas;
 static int res_modo(void) { if (g_res_modo < 0) { char b[8]; g_res_modo = os_entorno("CARRION_RESPLANDOR", b, sizeof b) > 0 ? atoi(b) : 0; if (g_res_modo < 0 || g_res_modo > 2) g_res_modo = 0; bench_log("[gl] resplandor: modo %d\n", g_res_modo); } return g_res_modo; }
 int x64_sin_desenfoque(void) { return res_modo() == 0; }   /* tools/manual/m42A190.c: el juego ni prepara las pasadas 2 a 5 */
+int x64_plantas_quietas(void) { static int v = -1; if (v < 0) { char b[8]; v = os_entorno("CARRION_PLANTAS_QUIETAS", b, sizeof b) > 0 && b[0] == '1'; } return v; }   /* tools/manual/m536EA0.c */
 N(g_CompileShader) { uint32_t i = rcx & 511;
     if (g_fuente[i]) { int n = 0; for (const char *q = g_fuente[i]; (q = strstr(q, "texture2D(")); q++) n++; g_sh_desenf[i] = n == 9 && strstr(g_fuente[i], "0.03125") && strstr(g_fuente[i], "vec4(6.0"); if (g_sh_desenf[i]) bench_log("[gl] sombreador %u: desenfoque de la iluminacion\n", (unsigned)rcx); }
     if (g_fuente[i]) { shader_compila((GLuint)rcx, g_fuente[i]); free(g_fuente[i]); g_fuente[i] = NULL; } return 0; }

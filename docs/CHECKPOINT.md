@@ -404,3 +404,29 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - **Pantalla apagada:** con ella apagada Windows solo da el OpenGL basico y el juego falla con `NoSuitableGraphicsDeviceException`. `CARRION_GLNULO=1` (o `-GlNulo` en `medir_nivel.ps1`) usa un OpenGL que no dibuja y funciona siempre; no sirve para imagenes.
 - El registro del arnes va con bufer: caracter a caracter, a ratos escribia ~20 bytes/s y el juego parecia colgado al arrancar.
 - `CARRION_OTROS=1` vuelca lo que hacian los demas hilos en un fallo; `work/cargas.ps1` repite cargas cortas para medir la frecuencia de una caida.
+
+## 23-12-2026: jungle, hilo de fisica
+- En la .75, jungle: el hilo principal espera al de fisica ~7 ms por fotograma (`[espera]` de `registro_081455`: ~290 esperas y 2000 ms cada 10 s). r3 va a 28,5 fps: faltan ~1,75 ms para 30.
+- **`664B90` reescrita** (`tools/manual/m664B90.c`, bit 2048): corte de dos segmentos, con la hoja de `rayo_hojas.h`. PC con comparacion: 0 distintas en los 14 niveles (hasta 5 M llamadas por nivel). **Sin mejora medible** en el PC (jungle, CPU del otro hilo mas cargado, con OpenGL nulo: 1,43 ms sin ella y 1,46 con ella, dos pasadas cada una; ruido). Sin medir en la Vita.
+- `7F034` es `ceilf` (1.686 llamadas por fotograma, ~25 instrucciones): no se reescribe, el compilador ya la deja casi optima.
+- `4605D0` (choque de cuerpos contra segmentos, ~7 % del hilo de fisica en jungle) sigue traducida: reescritura grande para una ganancia estimada de menos de 1 ms.
+- Para los ms que faltan quedan recortes visibles: plantas de jungle (`SimplePlant`, actualizacion `536EA0` 2,8 % y dibujo 2,7 % del hilo principal en instrucciones del PC). Sin decidir.
+- **Plantas quietas** (`tools/manual/m536EA0.c`, `CARRION_PLANTAS_QUIETAS=1`, apagado por defecto): se salta el muelle y el viento de las plantas (sin balanceo ni reaccion al rozarlas). Ahorro estimado ~0,8 ms en la Vita, **sin medir**. En capturas del PC (jungle, quieto) se ven igual. VPK `work/vita/carrion_r4.vpk` (lleva tambien `664B90`), sin probar en la Vita.
+- **Carga de jungle en la Vita (`registro_081455`): ~105 s desde que se abre hasta jugar**, con fotogramas de 22 y 43 s. El juego genera las capas del nivel en un solo hilo (`Layer generated in ... 1 threads`). Sin diagnosticar.
+
+## 23-12-2026: tiempo de carga de jungle (investigado, sin cambios)
+- Vita (`registro_081455`): 0-7 s arranque; 7-30 s inicializacion (fotogramas de 2-4 s, sin identificar); 30-52 s cargar nivel (`Done` 21,3 s); 52-102 s despues, con dos `Layer generated` de 17,5 y 19,1 s (1 hilo). Jugable a los ~105 s.
+- PC, perfil de la carga (`arnes_perfil10`, `-Ventana 0:65`, `perfil_carga2.txt`, instrucciones x64):
+  - Generacion de capas (4 hilos en el PC): `SimplexNoise.OpenSimplexNoise` `34B1D0` **~55 %** (funcion pequena y pura) y `Scene.LookGenerator` `407A40` ~26 %.
+  - Hilo principal: `Lz4DecoderStream` `301000` **20-35 %** (~1.000 M instrucciones), recolector de .NET (`64830`, `6D4F0`, `678xx`) ~20 %, JSON del nivel ~13 %.
+- **Estimado, sin medir:** ruido en nativo ~14 s menos; LZ4 en nativo ~5 s; `LookGenerator` ~6 s.
+- `CARRION_NUCLEOS=4` (generar en paralelo) se atasca en jungle (nota antigua, arriba): no usar sin mirarlo.
+
+## 23-12-2026: ruido y LZ4 en nativo (comprobado en PC, SIN MEDIR en la Vita)
+- `m34B1D0.c` (ruido, bit 4096 de `CARRION_SIN_MANUAL`): tablas estaticas copiadas a C una vez. `m301000.c` (LZ4, bit 8192): la traducida conserva marco y llamadas (el relleno puede provocar GC) y `tools/manual.py` le inserta ganchos nativos con lineas `@parche` del propio manual (se quitan y ponen en cada pasada).
+- Comprobacion: 14 niveles, 0 diferencias y 0 excepciones (ruido: 15 M de llamadas en jungle; junkyard, mines y weapons no llegan al millon que hace falta para imprimir su recuento). El modo de comprobacion solo compara el primer tramo de cada lectura LZ4; la salida completa se comparo por huellas con y sin el bit 8192 (`-DX64_LZ4_HUELLA`, jungle): 65 lecturas grandes (42 MB) y 1,55 M pequenas, identicas.
+- PC (`arnes_n`, jungle, 2 rondas): capas 0,91/0,89 -> 0,83/0,75 s y 0,75/0,78 -> 0,67/0,69 s (**-8 a -16 %**); nivel 4,58 -> 4,34 y 1,45 -> 1,35 s. Es mucho menos de lo que sugeria la cuenta de instrucciones (~55 % en el ruido): **la estimacion de ~20 s menos en la Vita no esta respaldada**; el A9 puede ganar mas que el PC, pero hay que medirlo.
+- VPK: `work/vita/carrion_r5.vpk` (r4 + esto), sin instalar. Medir: jungle con `CARRION_SIN_MANUAL=12288` y con 0, mismo VPK; comparar `Layer generated`, `Total elapsed` y el momento en que empiezan los fps.
+- **Intento de medir r5 en la .75 (23-12, 12:07-12:20): NO VALE.** La subida del VPK se corto, la instalacion dio error (0x80010002) y el script siguio: las 4 pasadas son del **r3** ya instalado. Ruido, LZ4 y plantas quietas siguen sin medir en la Vita. `vita/probar.sh` ahora reintenta la subida y se para si no instala.
+- Lo que si dejan (4 pasadas de r3): la carga se repite muy igual (capas 17,5 y 19,1 s; ultimo fotograma de carga a los 102-104 s) y **los fps de jungle varian solos entre pasadas de 27,5 a 29,4**: una mejora de menos de ~2 fps no se distingue con una sola pasada (tambien cuenta para el 26,9 -> 28,5 de r3).
+- La .75 queda libre y con ajustes normales: `entorno.txt` = `CARRION_SINSONIDO=1`, `argumentos.txt` = `-disablemods`.

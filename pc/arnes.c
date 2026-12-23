@@ -56,6 +56,7 @@ static struct hinfo g_hilos[128]; static volatile LONG g_nhilos;
 static WCHAR g_capdir[MAX_PATH]; static volatile LONG g_frames;
 #include "perfil.h"
 int x64_sin_manual;   /* en la Vita, CARRION_SIN_MANUAL (vita/main.c); en el PC, la misma variable (wmain) */
+int x64_plantas_quietas(void) { static int v = -1; if (v < 0) { char t[8]; v = GetEnvironmentVariableA("CARRION_PLANTAS_QUIETAS", t, sizeof t) && t[0] == '1'; if (v) bench_log("[plantas] quietas: la actualizacion no se hace\n"); } return v; }
 int x64_sin_desenfoque(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_RESPLANDOR", b, sizeof b) && b[0] == '0'; } return v; }   /* en el PC, solo si se pide */
 static int con_capa(void);
 static void ensure_thread(int main_thread) {
@@ -293,7 +294,13 @@ static double g_paseo = -1; static int g_fps, g_psx = 960, g_psy = 540; static v
 static void mide_cpu(void) {
     static uint64_t c0; static int n; static double hz; uint64_t c; QueryThreadCycleTime(GetCurrentThread(), &c);
     if (!hz) { LARGE_INTEGER f, a, z; uint64_t x, y; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); x = __rdtsc(); do QueryPerformanceCounter(&z); while (z.QuadPart - a.QuadPart < f.QuadPart / 50); y = __rdtsc(); hz = (double)(y - x) * f.QuadPart / (z.QuadPart - a.QuadPart); QueryThreadCycleTime(GetCurrentThread(), &c); c0 = c; return; }
-    if (++n == 300) { bench_log("[cpu] fotograma %ld: hilo principal %.3f ms de CPU por fotograma\n", g_frames, (double)(c - c0) / hz * 1000 / n); n = 0; c0 = c; }
+    if (++n == 300) {
+        static uint64_t ant[128]; static HANDLE h[128]; double mayor = 0; int m = -1;   /* el hilo del juego que mas CPU gasta aparte del principal: en los niveles, el de fisica */
+        for (int k = 0; k < 128 && k < g_nhilos; k++) { uint64_t t; if (g_hilos[k].tid == GetCurrentThreadId()) continue;
+            if (!h[k]) h[k] = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, g_hilos[k].tid);
+            if (!h[k] || !QueryThreadCycleTime(h[k], &t)) continue;
+            double d = (double)(t - ant[k]) / hz * 1000 / n; ant[k] = t; if (d > mayor) { mayor = d; m = k; } }
+        bench_log("[cpu] fotograma %ld: hilo principal %.3f ms de CPU por fotograma; otro %d: %.3f ms\n", g_frames, (double)(c - c0) / hz * 1000 / n, m, mayor); n = 0; c0 = c; }
 }
 static void despues_de_swap(void) {
     static int ini; static LARGE_INTEGER f, t0, sig; LARGE_INTEGER t;
