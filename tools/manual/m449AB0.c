@@ -23,7 +23,7 @@ struct m449_cel { uint32_t sello, de, n; uint64_t o30, o38; };
 #define M449_MAX 32768u
 static struct m449_cel *m449_c; static uint32_t m449_nc, m449_sello, m449_usadas; static uint64_t (*m449_m)[2], m449_job; static struct x64_hilo *m449_h;
 #ifdef X64_COMPRUEBA_MANUAL
-static unsigned long long m449_vis, m449_salt, m449_cand, m449_pasan, m449_rap;
+static __thread int m449_movido; static unsigned long long m449_vis, m449_salt, m449_cand, m449_pasan, m449_rap;
 #endif
 /* 1 si la cache sirve para esta llamada */
 static int m449_abre(struct x64_hilo *H, uint64_t th, uint32_t ncel) {
@@ -127,6 +127,9 @@ entera:
                 }
                 th = g_cs[0]; lst = g_cs[2]; body = g_cs[3]; xr = (uint32_t)g_cs[6]; flag = g_cs[7];
                 grp = M64(sp + 0x30); cell = M64(sp + 0x28);
+#ifdef X64_COMPRUEBA_MANUAL
+                if (th != rcx || body != r8 || lst != r9) m449_movido = 1;
+#endif
             }
         }
     }
@@ -140,7 +143,8 @@ static unsigned m449AB0_n, m449AB0_mal; static unsigned long long m449_dadas;
 uint64_t fa_449AB0(GSP rsp, struct x64_hilo *H, uint64_t rcx, uint64_t rdx, uint64_t r8, uint64_t r9, double xa0, double xa1, double xa2, double xa3) {
 #ifdef X64_COMPRUEBA_MANUAL
     uint64_t lst = r9; uint32_t v0 = M32(lst + 0x14);
-    m449AB0_nat(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
+    m449_movido = 0; m449AB0_nat(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3);
+    if (m449_movido) return 0;   /* el GC movio fis, cuerpo o lista (crecer la lista o la cache de tipos de 8E84F0 reservan memoria): rcx/r8/r9 ya no valen para la traducida (caidas al cargar sequence2 en el arnes, 23-12) */
     uint32_t cn = M32(lst + 0x10), vn = M32(lst + 0x14); static uint64_t el[4096]; int cabe = cn <= 4096;
     if (cabe) for (uint32_t i = 0; i < cn; i++) el[i] = MP(MP(lst + 8) + 0x10 + 8 * i);
     uint64_t rr = fa_449AB0_trad(rsp, H, rcx, rdx, r8, r9, xa0, xa1, xa2, xa3); m449AB0_n++;

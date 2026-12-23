@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <x86intrin.h>
 #include "x64rt.h"
 #include "../runtime/win32mini.h"
 
@@ -19,11 +20,12 @@ void bench_log(const char *fmt, ...) {
     EnterCriticalSection(&g_logcs);
     va_start(ap, fmt); vfprintf(g_log ? g_log : stderr, fmt, ap); va_end(ap);
     va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
-    if (g_log) fflush(g_log);
+    if (g_log) fflush(g_log); fflush(stderr);
     LeaveCriticalSection(&g_logcs);
 }
 static void dump_traza(int n);
-void bench_fatal(void) { dump_traza(16); bench_log("[error] fin anticipado (hilo %lu)\n", GetCurrentThreadId()); if (g_log) fflush(g_log); TerminateProcess(GetCurrentProcess(), 3); }
+static void textos_net(void);
+void bench_fatal(void) { dump_traza(16); textos_net(); bench_log("[error] fin anticipado (hilo %lu)\n", GetCurrentThreadId()); fflush(stderr); if (g_log) fflush(g_log); TerminateProcess(GetCurrentProcess(), 3); }
 int x64_load_pe(const uint8_t *d, size_t n, void *(*alloc_low)(size_t));
 
 static uint8_t *IMG;                 /* imagen cargada */
@@ -53,7 +55,8 @@ struct hinfo { DWORD tid; struct x64_traza *tr; volatile uint32_t *n; uint32_t v
 static struct hinfo g_hilos[128]; static volatile LONG g_nhilos;
 static WCHAR g_capdir[MAX_PATH]; static volatile LONG g_frames;
 #include "perfil.h"
-int x64_sin_manual;   /* en la Vita, CARRION_SIN_MANUAL (vita/main.c); en el PC siempre 0 */
+int x64_sin_manual;   /* en la Vita, CARRION_SIN_MANUAL (vita/main.c); en el PC, la misma variable (wmain) */
+int x64_sin_desenfoque(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_RESPLANDOR", b, sizeof b) && b[0] == '0'; } return v; }   /* en el PC, solo si se pide */
 static int con_capa(void);
 static void ensure_thread(int main_thread) {
     if (t_stack) return;
@@ -205,7 +208,9 @@ static void resolver_swap(void) {
     w_flags = (uint64_t)GetProcAddress(m, "SDL_GetWindowFlags"); w_warp = (uint64_t)GetProcAddress(m, "SDL_WarpMouseInWindow"); w_getpos = (void *)GetProcAddress(m, "SDL_GetWindowPosition");
     bench_log("[sdl] SDL2.dll cargada; SDL_GL_SwapWindow en %p\n", (void *)g_swap);
 }
+static int gl_nulo(void);
 static void capturar(uint64_t win, int n) {
+    if (gl_nulo()) return;
     HMODULE sdl = GetModuleHandleA("SDL2.dll"), gl = GetModuleHandleA("opengl32.dll");
     if (!sdl || !gl) return;
     void (*getsize)(uint64_t, int *, int *) = (void *)GetProcAddress(sdl, "SDL_GL_GetDrawableSize");
@@ -270,6 +275,9 @@ static void antes_de_swap(uint64_t win) {
     LONG f = InterlockedIncrement(&g_frames);
     DWORD now = GetTickCount();
     if (f == 1) { t_next = now + 5000; t0 = now; cargar_guion(); bench_log("[sdl] primer frame\n"); }
+    if (f % 60 == 1 && !gl_nulo()) {   /* sin esperar al refresco: con la pantalla apagada el intercambio se queda parado (los fps los marca CARRION_FPS) */
+        HMODULE sdl = GetModuleHandleA("SDL2.dll"); int (*si)(int) = sdl ? (void *)GetProcAddress(sdl, "SDL_GL_SetSwapInterval") : NULL; if (si) si(0);
+    }
     for (int i = 0; i < g_ntec; i++) {
         struct tecla *k = &g_tec[i];
         if (k->fase == 0 && now - t0 >= k->t) { pulsar(win, k, 1); k->fase = 1; }
@@ -281,11 +289,18 @@ static void antes_de_swap(uint64_t win) {
 /* paseo automatico (CARRION_PASEO=segundo de inicio): el raton recorre objetivos pseudoaleatorios repetibles con el boton
    izquierdo pulsado (mover la criatura) y pulsos del derecho (agarrar); sirve de jugador para medir con movimiento. */
 static double g_paseo = -1; static int g_fps, g_psx = 960, g_psy = 540; static volatile int g_paseando;
+/* tiempo de CPU del hilo principal por fotograma (sin las esperas): para comparar versiones con CARRION_FPS=30 y CARRION_GLNULO=1 */
+static void mide_cpu(void) {
+    static uint64_t c0; static int n; static double hz; uint64_t c; QueryThreadCycleTime(GetCurrentThread(), &c);
+    if (!hz) { LARGE_INTEGER f, a, z; uint64_t x, y; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); x = __rdtsc(); do QueryPerformanceCounter(&z); while (z.QuadPart - a.QuadPart < f.QuadPart / 50); y = __rdtsc(); hz = (double)(y - x) * f.QuadPart / (z.QuadPart - a.QuadPart); QueryThreadCycleTime(GetCurrentThread(), &c); c0 = c; return; }
+    if (++n == 300) { bench_log("[cpu] fotograma %ld: hilo principal %.3f ms de CPU por fotograma\n", g_frames, (double)(c - c0) / hz * 1000 / n); n = 0; c0 = c; }
+}
 static void despues_de_swap(void) {
     static int ini; static LARGE_INTEGER f, t0, sig; LARGE_INTEGER t;
     if (!ini) { char b[32]; ini = 1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0); sig = t0;
         if (GetEnvironmentVariableA("CARRION_FPS", b, sizeof b)) g_fps = atoi(b);
         if (GetEnvironmentVariableA("CARRION_PASEO", b, sizeof b)) g_paseo = atof(b); }
+    { static int m = -1; if (m < 0) m = GetEnvironmentVariableA("CARRION_CPU", NULL, 0) > 0; if (m) mide_cpu(); }
     if (g_fps > 0) {
         sig.QuadPart += f.QuadPart / g_fps; QueryPerformanceCounter(&t);
         if (t.QuadPart > sig.QuadPart + f.QuadPart / 4) sig = t;
@@ -338,6 +353,43 @@ static void gl_traza(uint64_t t, struct nblk *b) {
     fputc('\n', g_glf); fflush(g_glf);
 }
 
+/* CARRION_GLNULO=1: OpenGL de mentira (no dibuja nada). Para contar instrucciones y comparar reescrituras sin depender de la grafica:
+   con la pantalla apagada Windows solo da el OpenGL basico y el juego no puede crear el dispositivo. La logica y las llamadas GL son las mismas. */
+static uint32_t gn_id; static uint8_t *gn_buf;
+static uint64_t gn_cero(void) { return 0; }
+static uint64_t gn_nuevo(void) { return ++gn_id; }
+static uint64_t gn_gen(int n, uint32_t *p) { for (int i = 0; i < n; i++) p[i] = ++gn_id; return 0; }
+static uint64_t gn_fb(void) { return 0x8CD5; }
+static uint64_t gn_param(uint32_t o, uint32_t q, int *p) { (void)o; *p = q == 0x8B84 ? 0 : 1; return 0; }   /* INFO_LOG_LENGTH 0; estados y consultas, bien */
+static uint64_t gn_sitio(uint32_t pr, const char *n) { (void)pr; int v = 0; for (; *n; n++) if (*n >= '0' && *n <= '9') v = v * 10 + *n - '0'; return v & 15; }
+static uint64_t gn_mapa(void) { if (!gn_buf) gn_buf = VirtualAlloc(NULL, 64u << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); return (uint64_t)gn_buf; }
+static uint64_t gn_int(uint32_t q, int *p) {
+    *p = q == 0x0D33 ? 16384 : q == 0x8872 || q == 0x8869 || q == 0x8B4C || q == 0x8B4D || q == 0x84FF ? 16 : q == 0x8824 ? 8 : q == 0x8D57 ? 8 : q == 0x821B ? 4 : q == 0x821C ? 6 : 0; return 0; }
+static const char *gn_texto(uint32_t q) {
+    return q == 0x1F02 ? "4.6.0 nulo" : q == 0x1F03 ? "GL_ARB_framebuffer_object GL_EXT_framebuffer_object GL_EXT_texture_compression_s3tc GL_EXT_texture_compression_dxt1 GL_EXT_texture_filter_anisotropic "
+        "GL_EXT_texture_sRGB GL_ARB_depth_clamp GL_ARB_texture_float GL_ARB_half_float_pixel GL_EXT_framebuffer_sRGB GL_ARB_draw_buffers_blend" : "nulo"; }
+static int gl_nulo(void) { static int v = -1; if (v < 0) { char b[8]; v = GetEnvironmentVariableA("CARRION_GLNULO", b, sizeof b) && b[0] == '1'; } return v; }
+static int gl_nulo_antes(uint64_t t, struct nblk *b) {
+    static uint64_t gpa, sw, mk, cc, dc, si, sa; static int hecho; if (!gl_nulo()) return 0;
+    if (!hecho) { HMODULE m = GetModuleHandleA("SDL2.dll"); if (!m) return 0; hecho = 1;
+#define G(v, n) v = (uint64_t)GetProcAddress(m, n)
+        G(gpa, "SDL_GL_GetProcAddress"); G(sw, "SDL_GL_SwapWindow"); G(mk, "SDL_GL_MakeCurrent"); G(cc, "SDL_GL_CreateContext"); G(dc, "SDL_GL_DeleteContext"); G(si, "SDL_GL_SetSwapInterval"); G(sa, "SDL_GL_SetAttribute"); }
+#undef G
+    if (t == sw || t == mk || t == dc || t == si || t == sa) { b->ret = 0; return 1; }
+    if (t == cc) { b->ret = 0x1000; bench_log("[gl] nulo: no se dibuja nada\n"); return 1; }
+    if (t != gpa) return 0;
+    const char *n = (const char *)b->gpr[0]; void *f = gn_cero;
+    if (!strncmp(n, "glGen", 5) && n[strlen(n) - 1] != 'p' && !strstr(n, "Mipmap")) f = gn_gen;
+    else if (!strcmp(n, "glCreateShader") || !strcmp(n, "glCreateProgram")) f = gn_nuevo;
+    else if (!strncmp(n, "glCheckFramebufferStatus", 24)) f = gn_fb;
+    else if (!strcmp(n, "glGetShaderiv") || !strcmp(n, "glGetProgramiv") || !strncmp(n, "glGetQueryObject", 16)) f = gn_param;
+    else if (!strcmp(n, "glGetAttribLocation") || !strcmp(n, "glGetUniformLocation")) f = gn_sitio;
+    else if (!strcmp(n, "glMapBuffer")) f = gn_mapa;
+    else if (!strcmp(n, "glGetIntegerv")) f = gn_int;
+    else if (!strcmp(n, "glGetString")) f = gn_texto;
+    b->ret = (uint64_t)f; return 1;
+}
+
 /* ---------------- llamada del juego a una funcion nativa ---------------- */
 static uint64_t call_native_with(uint64_t target, X64_P) {
     struct nblk b;
@@ -355,7 +407,7 @@ static uint64_t call_native_with(uint64_t target, X64_P) {
     if (target == g_swap && g_swap) antes_de_swap(rcx);
     uint64_t cs[8]; memcpy(cs, g_cs, sizeof cs);       /* el nativo conserva los registros del juego */
     uint64_t save = t_gsp; t_gsp = rsp;
-    if (!ventana_antes(target, &b)) nb_call_native(&b);
+    if (!gl_nulo_antes(target, &b) && !ventana_antes(target, &b)) nb_call_native(&b);
     gl_traza(target, &b); ventana_despues(target, &b);
     t_gsp = save;
     if (target == g_swap && g_swap) { despues_de_swap(); mover_raton(rcx); }
@@ -485,7 +537,7 @@ static DWORD WINAPI vigia(void *p) {
         static LONG fprev;
         LONG fr = g_frames;
         bench_log("[vigia] %d s, %ld hilos del juego, %ld frames (%.1f fps)\n", vuelta * 10, g_nhilos, fr, (fr - fprev) / 10.0);
-        fprev = fr;
+        fprev = fr; fflush(stderr);
         for (LONG k = 0; k < g_nhilos && k < 128; k++) {
             struct hinfo *h = &g_hilos[k];
             uint32_t n = *h->n, d = n - h->visto; h->visto = n;
@@ -610,6 +662,21 @@ uint64_t nb_guest_enter_c(struct nblk *b, uint64_t ret_nativa) {
     return r;
 }
 
+/* al caer: cadenas de .NET a la vista desde la pila del juego (el mensaje de la excepcion sin capturar) */
+static int leg(uint64_t a) { MEMORY_BASIC_INFORMATION m; return a > 0x10000 && !(a & 7) && VirtualQuery((void *)a, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD)); }
+static int texto_net(uint64_t o) {
+    enum { EE_STRING = 0x1542AA0 }; if (!leg(o) || M64(o) != g_img + EE_STRING) return 0;
+    int n = (int)M32(o + 8); if (n < 6 || n > 4000) return 0;
+    char t[401]; int k = 0; for (; k < n && k < 400; k++) { uint16_t c = M16(o + 12 + 2 * k); t[k] = c >= 32 && c < 127 ? (char)c : ' '; }
+    t[k] = 0; bench_log("    [texto] %s\n", t); return 1;
+}
+static void textos_net(void) {
+    uint64_t sp = g_traza[(g_traza_n - 1) & 63].rsp & ~7ull; int q = 0;
+    for (int i = 0; i < 1024 && q < 12 && leg(sp + 8 * i); i++) {
+        uint64_t o = M64(sp + 8 * i); if (texto_net(o)) { q++; continue; }
+        if (leg(o) && INIMG(M64(o)) && !INIMG(o)) for (int f = 1; f < 10 && q < 12 && leg(o + 8 * f); f++) q += texto_net(M64(o + 8 * f));
+    }
+}
 static void dump_traza(int n) {
     bench_log("    ultimas funciones del juego (la mas reciente primero):\n");
     for (int i = 1; i <= n && i <= 64 && (uint32_t)i <= g_traza_n; i++) {
@@ -617,6 +684,14 @@ static void dump_traza(int n) {
         bench_log("      rva 0x%06X  rsp=0x%llX rcx=0x%llX vuelta=rva 0x%llX\n", t->rva, (unsigned long long)t->rsp, (unsigned long long)t->rcx,
                   (unsigned long long)(INIMG(M64(t->rsp)) ? M64(t->rsp) - g_img : M64(t->rsp)));
     }
+}
+/* en un fallo, tambien lo que hacian los demas hilos del juego (carreras) */
+static void dump_otros(void) {
+    static volatile LONG una; if (InterlockedExchange(&una, 1)) return;
+    for (int k = 0; k < 128 && k < g_nhilos; k++) { struct hinfo *h = &g_hilos[k]; if (!h->tr || h->tid == GetCurrentThreadId()) continue; uint32_t n = *h->n;
+        bench_log("    hilo %lu (%d):\n", h->tid, k);
+        for (uint32_t i = 1; i <= 24 && i <= n; i++) { struct x64_traza *t = &h->tr[(n - i) & 63]; uint64_t v = t->rsp ? M64(t->rsp) : 0;
+            bench_log("      rva 0x%06X rcx=0x%llX vuelta=0x%llX\n", t->rva, (unsigned long long)t->rcx, (unsigned long long)(INIMG(v) ? v - g_img : v)); } }
 }
 /* CARRION_PRUEBA=desenrollar: RtlVirtualUnwind y RtlLookupFunctionEntry de la capa contra los de Windows, con registros y pila
    al azar, en las direcciones de vuelta de las llamadas directas de todas las funciones del juego, y dentro de cada prologo. */
@@ -702,6 +777,7 @@ static LONG CALLBACK veh(EXCEPTION_POINTERS *ep) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (r->ExceptionCode == 0x406D1388 || r->ExceptionCode == DBG_PRINTEXCEPTION_C || r->ExceptionCode == 0x4001000A) return EXCEPTION_CONTINUE_SEARCH;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && GetEnvironmentVariableA("CARRION_OTROS", NULL, 0)) dump_otros();
     bench_log("[excepcion] codigo 0x%08lX en rip nativo %p (arnes+0x%llX, ver tools/simbolo.py) direccion 0x%llX, hilo %lu\n",
               r->ExceptionCode, r->ExceptionAddress, (unsigned long long)((uint64_t)r->ExceptionAddress - (uint64_t)GetModuleHandleW(NULL)),
               r->NumberParameters >= 2 ? (unsigned long long)r->ExceptionInformation[1] : 0ull, GetCurrentThreadId());
@@ -739,6 +815,8 @@ static void run_tls_callbacks(uint32_t reason) {
 static void *alloc_img(size_t n) { return VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
 
 int wmain(int argc, WCHAR **argv) {
+    { char b[16]; if (GetEnvironmentVariableA("CARRION_SIN_MANUAL", b, sizeof b)) x64_sin_manual = (int)strtoul(b, NULL, 0); }
+    setvbuf(stderr, NULL, _IOFBF, 1 << 16);   /* sin esto va caracter a caracter: con el PC en reposo, 20 bytes/s y el juego parado escribiendo */
     InitializeCriticalSection(&g_logcs);
     g_log = fopen("arnes.log", "w"); GetCurrentDirectoryW(MAX_PATH, g_capdir);
     if (argc < 2) { bench_log("uso: arnes.exe <ruta de Carrion.exe> [argumentos]\n"); return 2; }

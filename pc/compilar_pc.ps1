@@ -3,7 +3,7 @@ param([string]$Src = "D:\Proyectos\CarrionVita\work\full", [string]$Out = "D:\Pr
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 if ($Limpiar) { Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Force $Out | Out-Null
-$flags = @("-O1", "-DX64_PTR64", "-DX64_THREADS", "-DX64_TRAZA", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", "D:\Proyectos\CarrionVita\tools")
+$flags = @("-O1", "-DX64_PTR64", "-DX64_THREADS", "-DX64_TRAZA", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-I", "D:\Proyectos\CarrionVita\tools", "-I", "D:\Proyectos\CarrionVita\tools\manual")
 if ($env:X64_COMPRUEBA_PUNTEROS) { $flags += "-DX64_COMPRUEBA_PUNTEROS" }   # MP() avisa de cargas estrechadas que no son punteros
 if ($env:X64_COMPRUEBA_MANUAL) { $flags += "-DX64_COMPRUEBA_MANUAL" }   # funciones de tools/manual: compara con la traducida
 if ($Perfil) { $flags += "-DX64_PERFIL" }   # usar con -Src work\full_perfil (tools/perfil_c.py) y -Out work\arnes_perfil

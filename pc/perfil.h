@@ -7,6 +7,14 @@ struct philo { DWORD tid; struct x64_prof *cima; uint64_t total; struct parista 
 static struct philo g_ph[64]; static volatile LONG g_nph; static __thread struct philo *t_ph;
 static volatile int g_pon; static double g_pt0 = -1, g_pt1 = -1;
 static uint32_t *g_pfr; static int g_npfr;
+static uint32_t *g_cls;   /* por RVA de funcion: EEType (rva) del objeto que recibe en rcx, para ponerle nombre de clase (tools/perfil_ver.py) */
+static int legible(uint64_t a) { MEMORY_BASIC_INFORMATION m; return a > 0x10000 && !(a & 7) && VirtualQuery((void *)a, &m, sizeof m) && m.State == MEM_COMMIT && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD)); }
+static void apunta_clase(uint32_t rva, uint64_t rcx) {
+    uint32_t c = g_cls[rva]; if (c > 3) return;   /* 0-3: intentos; mas: EEType ya apuntado */
+    g_cls[rva] = c + 1;
+    if (!legible(rcx)) return;
+    uint64_t ee = *(uint64_t *)rcx; if (INIMG(ee) && ee - g_img > 0x1000000) g_cls[rva] = (uint32_t)(ee - g_img);
+}
 static struct philo *ph_yo(void) {
     if (!t_ph) {
         LONG k = InterlockedIncrement(&g_nph) - 1; if (k > 63) k = 63;
@@ -18,6 +26,7 @@ static struct philo *ph_yo(void) {
 void x64_prof_entra(struct x64_prof *p, uint64_t rsp, uint64_t rcx) {
     struct philo *h = ph_yo(); p->hilo = h; p->padre = h->cima; h->cima = p;
     struct x64_traza *t = &g_traza[g_traza_n++ & 63]; t->rva = p->rva; t->rsp = rsp; t->rcx = rcx;
+    if (g_pon && g_cls && p->rva < 1u << 24) apunta_clase(p->rva, rcx);
 }
 void x64_prof_sale(struct x64_prof *p) {
     struct philo *h = p->hilo; uint64_t inc = p->incl + p->n; uint32_t de = p->padre ? p->padre->rva : 0;
@@ -35,7 +44,8 @@ int x64_salta(uint32_t rva) {
     static uint32_t l[32]; static volatile int n = -1;
     if (n < 0) { char b[512] = ""; int k = 0; GetEnvironmentVariableA("CARRION_SALTA", b, sizeof b);
         for (char *t = b; *t && k < 32;) { char *e; l[k] = strtoul(t, &e, 16); if (e == t) break; k++; t = *e ? e + 1 : e; } n = k; }
-    if (g_frames < 10) return 0;
+    static int f0 = -1; if (f0 < 0) { char b[16]; f0 = GetEnvironmentVariableA("CARRION_SALTA_DESDE", b, sizeof b) ? atoi(b) : 10; }   /* fotograma en que empiezan los saltos */
+    if (g_frames < f0) return 0;
     for (int i = 0; i < n; i++) if (l[i] == rva) return 1;
     return 0;
 }
@@ -45,7 +55,7 @@ static void perfil_frame(double s) {
     if (!ini) { char b[64]; ini = 1; if (GetEnvironmentVariableA("CARRION_PERFIL", b, sizeof b)) sscanf(b, "%lf:%lf", &g_pt0, &g_pt1); g_pfr = calloc(1 << 20, 4); }
     uint64_t d = h->total - prev; prev = h->total;
     if (g_pt0 < 0) return;
-    if (!g_pon && s >= g_pt0 && s < g_pt1) { nativas_volcar(NULL, 1); g_pon = 1; n0 = 0; return; }
+    if (!g_pon && s >= g_pt0 && s < g_pt1) { nativas_volcar(NULL, 1); g_cls = VirtualAlloc(NULL, 4u << 24, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); g_pon = 1; n0 = 0; return; }
     if (g_pon && g_npfr < 1 << 20) g_pfr[g_npfr++] = (uint32_t)d;
     if (g_pon && s >= g_pt1) {
         g_pon = 0; WCHAR fn[MAX_PATH]; swprintf(fn, MAX_PATH, L"%ls\\perfil.txt", g_capdir);
@@ -54,6 +64,7 @@ static void perfil_frame(double s) {
         for (int i = 0; i < g_npfr; i++) fprintf(f, "F %u\n", g_pfr[i]);
         for (int k = 0; k < g_nph && k < 64; k++) for (uint32_t i = 0; i < PN; i++) { struct parista *e = &g_ph[k].t[i];
             if (e->n) fprintf(f, "A %lu %X %X %llu %llu %llu\n", g_ph[k].tid, e->de, e->a, e->n, e->propio, e->incl); }
+        if (g_cls) for (uint32_t i = 0; i < 1u << 24; i++) if (g_cls[i] > 3) fprintf(f, "C %X %X\n", i, g_cls[i]);
         nativas_volcar(f, 0); fclose(f);
         bench_log("[perfil] escrito perfil.txt (%d frames)\n", g_npfr); Sleep(200); TerminateProcess(GetCurrentProcess(), 0);
     }

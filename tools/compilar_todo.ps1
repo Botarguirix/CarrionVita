@@ -5,7 +5,7 @@ $ErrorActionPreference = "Continue"
 if ($Copiar -or -not (Test-Path $Dir)) {
     wsl.exe -d Ubuntu --cd ~ -e bash -c "rm -rf /mnt/d/Proyectos/CarrionVita/work/full && cp -r ~/carr/full /mnt/d/Proyectos/CarrionVita/work/full"
 }
-Copy-Item D:\Proyectos\CarrionVita\tools\x64rt.h $Dir -Force
+Copy-Item D:\Proyectos\CarrionVita\tools\x64rt.h, D:\Proyectos\CarrionVita\tools\manual\*.h $Dir -Force
 $env:PATH = "C:\vitasdk\bin;$env:PATH"
 $t0 = Get-Date
 $fuentes = Get-ChildItem $Dir -Recurse -Filter *.c | Where-Object { -not (Test-Path ($_.FullName -replace '\.c$', '.o')) }

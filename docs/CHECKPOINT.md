@@ -378,4 +378,29 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - **`CDD120` reescrita** (`tools/manual/mCDD120.c`, bit 256): `Array.IndexOf` de enteros con su busqueda `CE4E70`, ~1.000 llamadas por fotograma (3,2 % del hilo principal en el PC, las dos juntas). Excepciones por la traducida. **PC**: 1,2 M llamadas comparadas, **0 distintas**. VPK `work/vita/carrion_r2.vpk` (r44b + esta). **Sin medir en la Vita.**
 - Lo que queda en el perfil del PC son funciones de ~1 % (`45F760` 0,9 %, `A17E30` 1,1 %...) o envolturas de llamadas: antes de seguir, medir r2 en la Vita para ver cuanto rinde cada reescritura.
 - **Comprobacion en todos los niveles (PC, 22-12, `work/comprueba_niveles.ps1`, arnes `work/arnes_cm` con `X64_COMPRUEBA_MANUAL`): 0 distintas en los 14** (jungle, bunker, bureau, junkyard, lab, mines, nuclear, overworld, water, weapons, sequence0-2, ending), 0 excepciones de .NET. `44B730` entre 100.000 y 1,1 M llamadas por nivel, `CDD120` entre 200.000 y 3 M. Weapons y sequence1-2 necesitan mas de 65 s de carga en el arnes (pasada de 110 s). **Un arnes cada vez** (dos a la vez se paran) y **con la pantalla encendida**: con el PC 4 h sin uso el arnes se paraba a los 10-20 s en todos los niveles, tambien `arnes_10`; con el usuario delante, normal.
-- **Descartadas** por ahora: `44AC90` (recorre la rejilla y llama a `44B730` en cada casilla; esa llamada puede ir por la traducida y reservar, y el GC mueve objetos: habria que guardar sus punteros en la pila del invitado y recargarlos) y `4B0110` (dibujo: llama a siete funciones, tres veces cada una; su coste propio es poco).
+- **Descartada** por ahora: `4B0110` (dibujo: llama a siete funciones, tres veces cada una; su coste propio es poco). `44AC90` se descarto el 22-12 y se reescribio entera el 23-12 (abajo).
+
+## 23-12-2026: rayos y desenfoque (PC y Vita)
+- **`44AC90` reescrita** (`tools/manual/m44AC90.c`, bit 512 de `CARRION_SIN_MANUAL`): rayo por la rejilla, con segmentos y cuerpos en nativo y sin llamadas (no hay GC a mitad). Si toca la caja de un cuerpo que exige la llamada virtual, o la lista creceria, deshace y va entera la traducida. Comparte `rayo_hojas.h` con `44B730`. Nativas entre el 86 % (lab) y el 100 % de las llamadas.
+- **`449770` reescrita** (`tools/manual/m449770.c`, bit 1024): cuerpos de un rectangulo de casillas que casan con una mascara. Barrera del GC en linea. 100 % nativas.
+- **Desenfoque** (`tools/manual/m42A190.c`): con `CARRION_RESPLANDOR=0` (por defecto en la Vita) las pasadas 2 a 5, que ya se omitian al llegar a GL, ni se preparan. Deberia dar la misma imagen que el modo 0 anterior (capturas del 23-12, abajo).
+- **Comparacion en el PC: 0 distintas en los 14 niveles** (hasta 780.000 llamadas de `44AC90` y 180.000 de `449770` por nivel). `ending` y `sequence0` apenas usan estas dos funciones: no llegan al primer recuento.
+- **CPU del hilo principal en el PC** (`work/arnes_n`, sin comparaciones, OpenGL nulo, 30 fps, `CARRION_CPU=1`, `work/mide_cpu.ps1`; una sola pasada por variante, con ruido de varias centesimas):
+  | ms por fotograma, tras la carga | antes | + rayos y cuerpos | + desenfoque |
+  |---|---|---|---|
+  | weapons (media de 6 tramos) | 5,56 | 5,16 (-7 %) | 4,93 (-11 %) |
+  | jungle (media de 2 tramos) | 4,84 | 4,58 (-5 %) | 4,67 (sin diferencia clara) |
+  Es CPU del PC: no se traduce directamente a fps de la Vita.
+- VPK `work/vita/carrion_r3.vpk` (r2 + estas tres), **instalado y medido en la .75 (23-12, 08:00-08:18)**: 160 s por pasada, una pasada cada una, sin sonido, sin espera al refresco, sin jugar, 0 excepciones (`work/mide_r3.sh`, media de los 10 ultimos tramos):
+  | Nivel | la1 (mismo codigo que gl3) | r3 | registros |
+  |---|---|---|---|
+  | weapons | 29,1 fps | **35,4 fps (+22 %)** | `080017` / `080735` |
+  | jungle | 26,9 fps | **28,5 fps (+6 %)** | `080401` / `081455` |
+  r3 lleva tambien `44B730` y `CDD120` (r2), que no se habian medido: la mejora es del conjunto. Peor fotograma: ~65-70 ms en ambas. Jungle sigue por debajo de 30. Capturas en `work/medidas/r3_comparacion.jpg`.
+- En la .75 quedaron el `entorno.txt` y el `argumentos.txt` de una prueba anterior nuestra (`CARRION_SINSONIDO=1 CARRION_VSYNC=0 CARRION_RESPLANDOR=1`, `-level overworld`): abre en overworld, con el desenfoque completo y mas lento. **Dejarlos en los valores normales antes de que se juegue.**
+- **Perfil nuevo** (`arnes_perfil10`, nombres de clase con `perfil_ver.py`): weapons 2,22 M instrucciones por fotograma en el principal, humanos 35 % (los rayos de `50CC60`, 26 %), fisica `664B90` + `4605D0` 72 % de su hilo. Jungle 1,60 M: dibujo 58 %. Plantas, objetos colgantes y `HivePlace` ya comprueban si estan en pantalla antes de dibujarse: ahi no sobra dibujo.
+- **Candidatos:** `4605D0`+`664B90` en el hilo de fisica (weapons, exacto). Con cambio visible, pendiente de decidir: simular a menor ritmo los tentaculos y plantas lejanos.
+- **Caidas al cargar `sequence2` en `arnes_cm`: eran del arnes, no del juego.** La comparacion de `449AB0` llamaba a la traducida con los punteros de antes; si el GC movia los objetos durante la nativa (crecer la lista, o la cache de tipos de `8E84F0`), leia basura. Caia tambien con las reescrituras nuevas apagadas. Corregido (`m449_movido`): 18 cargas de 18 bien (antes, ~1 de cada 4). La rama no se compila en la Vita.
+- **Pantalla apagada:** con ella apagada Windows solo da el OpenGL basico y el juego falla con `NoSuitableGraphicsDeviceException`. `CARRION_GLNULO=1` (o `-GlNulo` en `medir_nivel.ps1`) usa un OpenGL que no dibuja y funciona siempre; no sirve para imagenes.
+- El registro del arnes va con bufer: caracter a caracter, a ratos escribia ~20 bytes/s y el juego parecia colgado al arrancar.
+- `CARRION_OTROS=1` vuelca lo que hacian los demas hilos en un fallo; `work/cargas.ps1` repite cargas cortas para medir la frecuencia de una caida.
