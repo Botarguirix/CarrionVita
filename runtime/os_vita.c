@@ -35,7 +35,7 @@ size_t os_bloque_tam(void) {
 void os_ejecutable(void *p, size_t n) { (void)p; (void)n; }                   /* los thunks los interpreta el anfitrion */
 void os_bloque_declara(size_t n) { g_bloque = n; }   /* RAM declarada al juego cuando el bloque lleva la imagen dentro */
 uint64_t os_ram_total(void) { return (uint64_t)env_num("CARRION_RAM", (int)(g_bloque >> 20)) << 20; }
-int os_nucleos(void) { return env_num("CARRION_NUCLEOS", 1); }
+int os_nucleos(void) { return env_num("CARRION_NUCLEOS", 3); }   /* hilos con los que el juego genera las capas al cargar: 3 probado en 5 niveles; con 4 jungle se atasca */
 
 /* ---------------- hilos ---------------- */
 void os_cerrojo_ini(os_cerrojo *c) { _Static_assert(sizeof(SceKernelLwMutexWork) <= sizeof(os_cerrojo), "cerrojo"); sceKernelCreateLwMutex((SceKernelLwMutexWork *)c, "carrion", 0, 0, NULL); }

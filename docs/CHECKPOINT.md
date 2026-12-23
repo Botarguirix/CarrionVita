@@ -430,3 +430,28 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 - **Intento de medir r5 en la .75 (23-12, 12:07-12:20): NO VALE.** La subida del VPK se corto, la instalacion dio error (0x80010002) y el script siguio: las 4 pasadas son del **r3** ya instalado. Ruido, LZ4 y plantas quietas siguen sin medir en la Vita. `vita/probar.sh` ahora reintenta la subida y se para si no instala.
 - Lo que si dejan (4 pasadas de r3): la carga se repite muy igual (capas 17,5 y 19,1 s; ultimo fotograma de carga a los 102-104 s) y **los fps de jungle varian solos entre pasadas de 27,5 a 29,4**: una mejora de menos de ~2 fps no se distingue con una sola pasada (tambien cuenta para el 26,9 -> 28,5 de r3).
 - La .75 queda libre y con ajustes normales: `entorno.txt` = `CARRION_SINSONIDO=1`, `argumentos.txt` = `-disablemods`.
+- **Pendiente: jungle con `CARRION_NUCLEOS=3`** (`work/mide_n3.sh`, r3 instalado, dos pasadas; comparar con capas 17,5/19,1 s y fin de carga a los 102-104 s). El 23-12 a las 12:38 no llego a lanzarse: el agente de la .75 contesta, pero **rechaza la credencial del PC** (`TLSV1_ALERT_UNKNOWN_CA`; el cliente reintenta en silencio y parece colgado). A las 12:20 aun la aceptaba. Es la misma consola (misma direccion fisica), la red va bien y el certificado del PC no ha cambiado; causa sin saber (WSL se reinicio a las 12:32, relacion sin demostrar). Probablemente haya que volver a emparejar, y eso lo hace el usuario. Al volver, comprobar `entorno.txt` y `argumentos.txt` (el cierre del script pudo dejarlos a medias).
+- **HECHO 23-12 13:37 (Vita .75, r3, dos pasadas): jungle con `CARRION_NUCLEOS=3` carga en 81 s en vez de 102-104.** Capas 17,5/19,1 -> 8,0/7,8 s; ultimo fotograma de carga a los 80,5 y 81,1 s; fps 28,4-28,8 (dentro de lo normal); 0 excepciones; sin atasco (el atasco era con 4). RAM libre 15 MiB en vez de 17. El valor por defecto sigue siendo 1 (`runtime/os_vita.c`). Falta: otros niveles con 3 y mas repeticiones antes de cambiarlo (el atasco con 4 sigue sin explicar).
+- La .75 volvio a aceptar la credencial despues de que el usuario reabriera el agente, sin emparejar.
+- **HECHO 23-12 16:18-16:34 (.75, r3, `work/mide_n5.sh`): cinco niveles con `CARRION_NUCLEOS=3`, una pasada cada uno, sin atascos ni excepciones** (7 cargas seguidas bien contando las dos de jungle). RAM libre minima 15 MiB. Criatura quieta, sin jugar.
+
+| Nivel | Capas 1 hilo -> 3 hilos (s) | Fin de carga 1 -> 3 (s) | fps con 3 |
+|---|---|---|---|
+| overworld | 7,8+7,9 -> 4,0+3,6 | 102-107 (version anterior a r3) -> 96 | 35-36 |
+| weapons | 6,5+7,1 -> 3,6+3,5 | 90 -> 87 | 34-36 |
+| nuclear | sin dato -> 1,7+1,3 | sin dato -> 75 | 37-38 |
+| water | 3,9+3,8 -> 2,2+1,8 | 77 (version anterior a r3) -> 72 | 35-37 |
+| jungle | 17,5+19,1 -> 8,0+7,8 | 102-104 -> 81 | 28-29 |
+
+- Fuera de jungle las capas ya pesan poco: manda "cargar el nivel" (20-38 s, un hilo) y ~30 s de arranque. Para bajar mas hay que ir ahi.
+- **Desde ahora 3 hilos por defecto** (`runtime/os_vita.c`; `CARRION_NUCLEOS=1` vuelve a lo de antes). VPK `work/vita/carrion_r6.vpk` = r5 + esto; instalado y visto en la .75 el 23-12 (abajo).
+- **r6 en la Vita .75 (23-12 16:39-16:52, `work/mide_r6.sh`), instalado; 3 cargas sin atascos ni excepciones, criatura quieta:**
+
+| Pasada | Capas (s) | Fin de carga (s) | fps |
+|---|---|---|---|
+| jungle | 6,8+6,6 | 77,8 | 29 |
+| jungle, `CARRION_SIN_MANUAL=12288` (sin ruido/LZ4 nativos) | 8,1+7,9 | 84,3 (con el r3 y 3 hilos, 80,5-81,1) | 29 |
+| overworld | 3,5+3,0 | 95,0 (r3 y 3 hilos: 96,4) | 35-36 |
+
+- Ruido nativo: ~2,6 s menos de capas en jungle. En la carga total, ~3 s (una pasada; la carga varia sola 2-3 s). La estimacion de ~20 s era falsa: el ahorro grande son los 3 hilos (~22 s). Jungle en total: 102-104 -> 78 s.
+- Sin probar: jugar, pasar de un nivel a otro y los otros niveles con el r6.
