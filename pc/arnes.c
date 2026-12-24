@@ -896,6 +896,8 @@ int wmain(int argc, WCHAR **argv) {
        CARRION_GCSEG: GCSegmentSize en MiB (potencia de 2, minimo 4; con la capa, 16 si no se dice otra cosa); los objetos grandes usan la mitad. */
     { char b[16] = "16"; if (GetEnvironmentVariableA("CARRION_GCSEG", b, sizeof b) || con_capa()) { M64(g_img + 0x1BBA838) = (uint64_t)atoi(b) << 20; bench_log("[arnes] segmentos del GC de %s MiB\n", b); } }
     /* CARRION_GEN0: GCGen0MaxBudget en KiB (poco: muchas mas recolecciones) */
+    /* CARRION_GEN0MIN: GCgen0size en KiB (cuanto se puede crear antes de recolectar; tope: medio segmento) */
+    { char b[16]; if (GetEnvironmentVariableA("CARRION_GEN0MIN", b, sizeof b)) { M64(g_img + 0x1BBA830) = (uint64_t)atoi(b) << 10; bench_log("[arnes] generacion 0 minima: %s KiB\n", b); } }
     { char b[16]; if (GetEnvironmentVariableA("CARRION_GEN0", b, sizeof b)) { M64(g_img + 0x1BBA868) = (uint64_t)atoi(b) << 10; bench_log("[arnes] generacion 0 del GC: %s KiB\n", b); } }
     /* TLS implicito */
     if (dd[9].Size) {

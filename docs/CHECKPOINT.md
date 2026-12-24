@@ -455,3 +455,42 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
 
 - Ruido nativo: ~2,6 s menos de capas en jungle. En la carga total, ~3 s (una pasada; la carga varia sola 2-3 s). La estimacion de ~20 s era falsa: el ahorro grande son los 3 hilos (~22 s). Jungle en total: 102-104 -> 78 s.
 - Sin probar: jugar, pasar de un nivel a otro y los otros niveles con el r6.
+
+### En que se van el arranque y la preparacion del nivel (23-12, solo PC; nada de esto probado aun en la Vita)
+
+- **El arnes reproduce la memoria de la Vita** con `CARRION_BLOQUE=220 CARRION_RAM=220 CARRION_NUCLEOS=3 CARRION_GCSEG=8`: jungle 148 MiB reservados (max 149), overworld 216 (max 216), igual que en los registros de la consola. Sirve para decidir ajustes del GC sin consola. Guion: `work/gc_carga.ps1` (variante `nombre:segmento:GCgen0size:CARRION_GC_CARGA`); resumen: `tools/gc_resumen.py`; arbol de llamadas con el GC dentro de cada rama: `tools/perfil_arbol.py`.
+- **Bancos de sonido:** de los 100 MiB que se leen al cargar jungle, 94 son `MasterBank.bank` (51 MiB) y `Sounds.bank` (45 MiB), de una sola lectura cada uno. Con `CARRION_SINSONIDO=1` no se usan. En la Vita esos dos fotogramas son de 4,1 y 4,0 s (r6). `CARRION_LECTURAS=1` (nuevo, `runtime/win32mini.c`, apagado) escribe lecturas, KiB y ms por archivo; vale tambien en la Vita.
+- **Recolector de .NET** (instrucciones del hilo principal durante la carga): jungle 32 recolecciones, 2.273 M (54 %); overworld 43, 4.177 M (64 %). El nivel crea ~235.000 objetos (`414330`) y otros tantos en `3D75E0` que sobreviven todos y se copian varias veces.
+  - Segmentos de 16 MiB en vez de 8 (`CARRION_GCSEG=16`, ya existe en la Vita): jungle 26 recolecciones, 1.849 M (-19 %), max 160 MiB; overworld 35, 2.671 M (-36 %), max 217 de 220 MiB. **DESCARTADO:** al comprobarlo, overworld se cierra por memoria con 16 (3 de 3; con 8 aguanta 2 de 2). La pasada de 217 MiB cupo por poco. Se queda en 8.
+  - `GCgen0size` de 2 y 4 MiB (`CARRION_GEN0MIN`, solo PC): no cambia nada; lo que dispara la recoleccion es llenar el segmento.
+  - No hacer las `Collect` que pide el juego (`CARRION_GC_CARGA`, 0 por defecto): -8 % la segunda, -14 % las tres en jungle, -9 % en overworld. Poco; no se recomienda (la basura se recogeria jugando).
+- **FMOD al iniciar** (2,8 s en la Vita): 388 M de instrucciones en buscar 487 funciones (`E4F50`), ~800.000 cada una. Sin mirar aun por que.
+- Lo demas del nivel en jungle: leer el JSON (`41F190`) 374 M; colocar objetos (`41F950`) 285 M, sobre todo `3FDE80`.
+- Las instrucciones no dan segundos: cada parte va a un ritmo distinto en la Vita. Los ahorros en segundos hay que medirlos alli.
+
+### r7 (23-12): sin leer los bancos cuando no hay sonido. Comprobado en el PC, SIN INSTALAR ni medir en la Vita
+
+- `work/vita/carrion_r7.vpk` = r6 + `runtime/win32mini.c`: con `CARRION_SINSONIDO`, los `.bank` se declaran de 4 KiB (`LoadBankMemory` esta sin hacer en el FMOD mudo y no mira los datos). Con sonido no cambia nada. `CARRION_BANCOS=1` los vuelve a leer enteros. Ahorro esperado: hasta ~8 s de arranque.
+- PC (`work/comprueba_r7.ps1`: mudo como la Vita, bloque de 220 MiB, 3 hilos, 58 s con paseo automatico, `arnes_cm/arnes_r7.exe`): 13 de 14 niveles cargan y siguen a 30 fps, 0 excepciones de .NET, 0 distintas, 0 NO CABE; se leen 6-9 MiB en vez de ~100. Falla bunker (abajo). No probado: pasar de un nivel a otro, guardar.
+- Memoria maxima reservada (de 220 MiB): overworld 216, weapons 192, nuclear 176, bureau 165, water 153, jungle 149, lab 121, junkyard 116, mines 108, sequence2 104, sequence1 92, sequence0 72, ending 72.
+
+### bunker no cabe en la memoria de la Vita [RAM-bound] (resuelto en el PC con m43A290, ver abajo; en el r8, SIN PROBAR en la Vita)
+
+- Con el bloque de 220 MiB bunker se cierra al cargar (`OutOfMemoryException`, `NO CABE`). **No es del r7:** leyendo los bancos como el r6 falla igual (2 de 2). Con un bloque de 400 MiB carga y llega a 285 reservados (270 entregados): faltan ~65 MiB. Nunca se ha probado en la consola.
+- Las comprobaciones anteriores "en los 14 niveles" no lo vieron: el arnes usaba 1024 MiB. Desde ahora, comprobar siempre con `CARRION_BLOQUE=220 CARRION_RAM=220`.
+- overworld queda a 4 MiB del limite: jugar mucho rato o encadenar niveles podria cerrarlo tambien.
+- Primera pista: los ~235.000 objetos `414330` que se crean por nivel en jungle, y otros tantos de `3D75E0`; en niveles grandes seran mas. Falta contar bytes por clase en bunker.
+
+### Censo de memoria y casillas de colision (23-12, PC; va en el r8)
+
+- **Causa:** el juego crea un `CollisionBucket` por casilla (`43A290`; bunker 78.848) y cada uno reserva de entrada 4 `List<T>` con sitio para 64, 4, 4 y 4 elementos, casi todas vacias: ~78 MiB de huecos en bunker.
+- **Arreglo:** `tools/manual/m43A290.c` las crea con capacidad 0 (la matriz vacia compartida de .NET) y crecen solas. Mismo contenido y mismo orden; no se recorta nada en pantalla. `CARRION_SIN_MANUAL=16384` vuelve a lo original.
+- Memoria maxima reservada con el bloque de 220 MiB (antes -> ahora): **bunker 285 -> 204**, overworld 216 -> 176, weapons 192 -> 164, nuclear 176 -> 144, bureau 165 -> 140, water 153 -> 128, jungle 149 -> 117-124, junkyard 116 -> 100, lab 121 -> 104, mines 108 -> 100, sequence0-2 72/92/104 -> 64/84/88, ending 72 -> 64.
+- 14 niveles con segmentos de 8 MiB (`work/comprueba_r7.ps1 -Exe arnes_r8.exe`): cargan todos, 0 `NO CABE`, 0 distintas. bunker y overworld 105 s sin crecer (204 y 176).
+- Recolector durante la carga (instrucciones): jungle 2.273 -> 1.614 M (-29 %), overworld 4.177 -> 2.673 M (-36 %). Segundos en la Vita: sin medir.
+- **Con sonido** el bloque es menor (FMOD pide ~56 MiB): bunker no cabria. Falta recortar mas para entonces.
+- Lo que queda en bunker (170 MiB de objetos): 39 MiB en ~990 `Byte[]` (sin averiguar de quien), 37 `LayerTileData` (603.868 de 64 B), 29 `PathfinderNode` (630.784 de 48 B), 8 en una sola matriz creada por `3499F0`, 7 `Color[]`.
+- Herramientas: `CARRION_CENSO=1` (censo por clase tras cada `Collect` pedido, `w32_censo` en `runtime/win32mini.c`) y `tools/censo_ver.py <prefijo> <niveles>`.
+- weapons en una pasada larga volvio al menu: la criatura murio en el paseo y no hay `checkpoint_0` porque `-level` empieza sin partida guardada (`gamelog.txt`: "Save file not found"). Pasa tambien con las listas originales (`CARRION_SIN_MANUAL=16384`: 1 de 2; con las nuevas 2 de 2), asi que no lo causa m43A290.
+- **r8 compilado (23-12), SIN INSTALAR:** `work/vita/carrion_r8.vpk` = r7 + `m43A290` (objetos de `work/full_hojas10`, sobre los que no se ha hecho la prueba de los 14 niveles: esa fue con `work/full` en el PC). Lleva tambien `CARRION_CENSO` y `CARRION_GC_CARGA`, apagados.
+- **Siguiente:** instalar el r8 en la consola, medir el arranque y probar bunker.

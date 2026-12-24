@@ -189,6 +189,29 @@ W(VirtualAlloc) {          /* dir, tam, tipo, proteccion */
     if (!r) FALLA(8);
     return r;
 }
+/* Censo del monton de .NET (CARRION_CENSO=1; lo llama tools/manual/m8DD430.c tras cada recoleccion pedida): objetos y bytes por clase.
+   Cada segmento del GC empieza con {allocated, committed, reserved, used, mem}; los objetos van seguidos: EEType (+0 tam. de elemento, +4 tam. base), longitud en +8. */
+struct censo { uint32_t rva, n; uint64_t b, lleno; };
+static int censo_cmp(const void *a, const void *b) { uint64_t x = ((const struct censo *)a)->b, y = ((const struct censo *)b)->b; return x < y ? 1 : x > y ? -1 : 0; }
+void w32_censo(const char *nota) {
+    enum { NC = 8192 }; struct censo *c = calloc(NC, sizeof *c); uint64_t tot = 0, res = 0; unsigned seg = 0, cortes = 0, clases = 0;
+    for (size_t i = 0; i < g_mem_n / GRAN; i++) {
+        uint32_t n = g_gran[i]; if (!n || n == ~0u) continue;
+        uint64_t s = BASE + i * GRAN, f = s + (uint64_t)n * GRAN; if (g_pag[i * (GRAN / PAG)] != 1 || (uint64_t)n * GRAN < 1u << 20) continue;
+        uint64_t mem = M64(s + 32), com = M64(s + 8), rs = M64(s + 16); if (mem <= s || mem > s + 0x10000 || com > f || com < mem || rs > f || rs < com) continue;
+        seg++; res += (uint64_t)n * GRAN; uint64_t o = mem, al = M64(s); if (al > com || al < mem) al = com;
+        while (o + 24 <= com) {
+            uint64_t ee = M64(o) & ~7ull; if (ee < g_img || ee - g_img > 0x4000000) { if (o < al) cortes++; break; }
+            uint32_t es = M16(ee), bs = M32(ee + 4); uint64_t t = bs + (es ? (uint64_t)M32(o + 8) * es : 0); t = (t + 7) & ~7ull; if (t < 24 || o + t > com) { if (o < al) cortes++; break; }
+            uint32_t r = (uint32_t)(ee - g_img), h = r * 2654435761u >> 19; while (c[h].n && c[h].rva != r) h = (h + 1) & (NC - 1);
+            if (!c[h].n) clases++; c[h].rva = r; c[h].n++; c[h].b += t; tot += t; o += t;
+        }
+    }
+    qsort(c, NC, sizeof *c, censo_cmp);
+    bench_log("[censo] %s: %u segmentos, %u KiB reservados, %u KiB en objetos, %u clases, %u cortes\n", nota, seg, (unsigned)(res >> 10), (unsigned)(tot >> 10), clases, cortes);
+    for (int i = 0; i < 60 && c[i].n; i++) bench_log("[censo]   %X %u %llu\n", c[i].rva, c[i].n, (unsigned long long)c[i].b);
+    free(c);
+}
 W(VirtualFree) {
     if (!en_mem(rcx)) FALLA(487);
     size_t o = (size_t)(rcx - BASE); int ok = 1;
@@ -253,6 +276,8 @@ struct obj {
     struct obj *dueno; int veces;            /* mutex */
     void *hos; os_sem *sem, *arranque; int suspendido, prio; uint32_t id; uint64_t fn, arg;   /* hilo */
     void *f;                                 /* archivo */
+    int corto;                               /* banco de sonido con el sonido apagado: se declara de 4 KiB (tam_dicho) */
+    uint32_t l_n; uint64_t l_b, l_t; char *l_nom;   /* CARRION_LECTURAS: lecturas, bytes, tiempo (100 ns) y nombre */
 };
 #define MAGIA 0x4F424A31u
 #define HND(o) ((uint64_t)(uintptr_t)(o))
@@ -273,9 +298,17 @@ static struct obj *de(struct x64_hilo *H, uint64_t h) {
     struct obj *o = P(h); return o->magia == MAGIA ? o : NULL;
 }
 static void coge(struct obj *o) { __atomic_fetch_add(&o->refs, 1, __ATOMIC_RELAXED); }
+/* CARRION_LECTURAS=1: al cerrar cada archivo, cuanto se leyo de el y cuanto tardo (y el total del juego hasta ahi) */
+static uint64_t g_lec_b, g_lec_t; static uint32_t g_lec_n;
+static void lecturas_fin(struct obj *o) {
+    if (!o->l_nom) return;
+    uint64_t b = __atomic_add_fetch(&g_lec_b, o->l_b, __ATOMIC_RELAXED), t = __atomic_add_fetch(&g_lec_t, o->l_t, __ATOMIC_RELAXED); uint32_t n = __atomic_add_fetch(&g_lec_n, o->l_n, __ATOMIC_RELAXED);
+    bench_log("[lee] %s: %u lecturas, %u KiB, %u ms; total %u lecturas, %u KiB, %u ms\n", o->l_nom, o->l_n, (unsigned)(o->l_b >> 10), (unsigned)(o->l_t / 10000), n, (unsigned)(b >> 10), (unsigned)(t / 10000));
+    free(o->l_nom);
+}
 static void deja(struct obj *o) {
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL)) return;
-    if (o->tipo == O_ARCHIVO) os_cierra(o->f);
+    if (o->tipo == O_ARCHIVO) { lecturas_fin(o); os_cierra(o->f); }
     if (o->sem) os_sem_borra(o->sem);
     if (o->arranque) os_sem_borra(o->arranque);
     o->magia = 0; __atomic_fetch_sub(&g_nobj, 1, __ATOMIC_RELAXED); free(o);
@@ -473,6 +506,13 @@ W(RegEnumKeyExW) { return 259; }   /* ERROR_NO_MORE_ITEMS */
 static struct obj *g_std[3];
 W(GetStdHandle) { int k = -10 - (int32_t)rcx; if (k < 0 || k > 2) { T_ERR = 6; return INVALIDO; } return HND(g_std[k]); }
 W(GetFileType) { struct obj *o = de(H, rcx); T_ERR = 0; if (!o) FALLA(6); return o->tipo == O_ARCHIVO ? 1 : o->tipo == O_CONSOLA ? 3 : 0; }
+/* Con CARRION_SINSONIDO el juego lee enteros MasterBank.bank y Sounds.bank (94 MiB, ~8 s en la Vita) para un FMOD mudo que no los mira.
+   Se le dice que miden 4 KiB y solo lee eso. Con sonido no cambia nada. CARRION_BANCOS=1: leerlos enteros igualmente. */
+static int banco_mudo(const char *r) {
+    static int mudo = -1; if (mudo < 0) { char v[8]; mudo = os_entorno("CARRION_SINSONIDO", v, sizeof v) > 0 && !(os_entorno("CARRION_BANCOS", v, sizeof v) > 0 && v[0] == '1'); }
+    size_t k = strlen(r); return mudo && k > 5 && !strcmp(r + k - 5, ".bank");
+}
+static uint64_t tam_dicho(struct obj *o, uint64_t t) { return o->corto && t > 4096 ? 4096 : t; }
 W(CreateFileW) {           /* ruta, acceso, compartir, sa, disposicion, flags, plantilla */
     char b[1024]; uint32_t a = U32(rdx), d = U32(ARG(5)); int e, m = 0;
     if (a & 0x90000001u) m |= OS_LEER;
@@ -489,14 +529,18 @@ W(CreateFileW) {           /* ruta, acceso, compartir, sa, disposicion, flags, p
     }
     void *f = os_abre(b, m, &e); T_ERR = (uint32_t)e;
     if (!f) { bench_log("[capa] no abre \"%s\": error %d\n", corta(b), e); return INVALIDO; }
-    struct obj *o = nuevo(O_ARCHIVO); o->f = f; return HND(o);
+    struct obj *o = nuevo(O_ARCHIVO); o->f = f; if (!(m & OS_ESCRIBIR) && banco_mudo(b)) { o->corto = 1; bench_log("[capa] sin sonido: no se lee el banco %s\n", corta(b)); }
+    { static int lec = -1; if (lec < 0) { char v[8]; lec = os_entorno("CARRION_LECTURAS", v, sizeof v) > 0 && v[0] == '1'; } if (lec) { size_t k = strlen(b); o->l_nom = malloc(80); snprintf(o->l_nom, 80, "%s", k > 60 ? b + k - 60 : b); } }
+    return HND(o);
 }
 #define ARCH(v) struct obj *v = de(H, rcx); if (!v) FALLA(6)
 static void ov_mueve(struct obj *o, uint64_t ov) { if (ov) os_mueve(o->f, (int64_t)M64(ov + 16), 0); }
 W(ReadFile) {              /* h, buf, n, &leidos, overlapped */
     ARCH(o);
     if (o->tipo != O_ARCHIVO) { if (r9) M32(r9) = 0; return 1; }
+    uint64_t t = o->l_nom ? os_reloj() : 0;
     ov_mueve(o, ARG(5)); int64_t r = os_lee(o->f, P(rdx), U32(r8)); if (r < 0) FALLA(30);
+    if (o->l_nom) { o->l_t += os_reloj() - t; o->l_n++; o->l_b += (uint64_t)r; }
     if (r9) M32(r9) = (uint32_t)r;
     return 1;
 }
@@ -511,10 +555,11 @@ W(WriteConsoleW) { if (r9) M32(r9) = U32(r8); return 1; }
 W(SetFilePointerEx) { ARCH(o); if (o->tipo != O_ARCHIVO) FALLA(6); int64_t r = os_mueve(o->f, (int64_t)rdx, (int)U32(r9)); if (r < 0) FALLA(131); if (r8) M64(r8) = (uint64_t)r; return 1; }
 W(SetEndOfFile) { ARCH(o); if (o->tipo != O_ARCHIVO) FALLA(6); int e = os_recorta(o->f); if (e) FALLA(e); return 1; }
 W(FlushFileBuffers) { ARCH(o); if (o->tipo == O_ARCHIVO) os_vuelca(o->f); return 1; }
-W(GetFileSizeEx) { ARCH(o); struct os_info i; if (o->tipo != O_ARCHIVO || os_info_abierto(o->f, &i)) FALLA(6); M64(rdx) = i.tam; return 1; }
+W(GetFileSizeEx) { ARCH(o); struct os_info i; if (o->tipo != O_ARCHIVO || os_info_abierto(o->f, &i)) FALLA(6); M64(rdx) = tam_dicho(o, i.tam); return 1; }
 #define ATRIB(i) ((i).carpeta ? 0x10u : 0x80u)
 W(GetFileInformationByHandleEx) {
     ARCH(o); struct os_info i; if (o->tipo != O_ARCHIVO || os_info_abierto(o->f, &i)) FALLA(6);
+    i.tam = tam_dicho(o, i.tam);
     if (U32(rdx) == 1 && U32(r9) >= 24) { M64(r8) = (i.tam + 4095) & ~4095ull; M64(r8 + 8) = i.tam; M32(r8 + 16) = 1; M8(r8 + 20) = 0; M8(r8 + 21) = (uint8_t)i.carpeta; return 1; }
     if (!U32(rdx) && U32(r9) >= 40) { M64(r8) = i.creado; M64(r8 + 8) = i.usado; M64(r8 + 16) = M64(r8 + 24) = i.escrito; M32(r8 + 32) = ATRIB(i); return 1; }
     bench_log("[capa] FALTA GetFileInformationByHandleEx clase %u\n", U32(rdx)); FALLA(87);

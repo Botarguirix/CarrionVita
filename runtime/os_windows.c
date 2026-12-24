@@ -106,7 +106,26 @@ void os_azar(void *b, uint32_t n) {
 void os_relanza(void) { }
 void os_fin(int codigo) { fflush(NULL); ExitProcess((UINT)codigo); }
 void *os_dl_abre(const char *nombre) { WCHAR w[1024]; return LoadLibraryW(ancho(nombre, w)); }
-void *os_dl_busca(void *m, const char *nombre) { return (void *)GetProcAddress((HMODULE)m, nombre); }
+/* CARRION_SINSONIDO en el PC: el mismo FMOD mudo que vita/nativas.c (lo que no esta en la lista devuelve 0, como alli) */
+static uint64_t m_falso(void) { static volatile LONG n; return 0x5D800000u + 16 * (InterlockedIncrement(&n) & 0xFFFF); }
+static uint64_t m_cero(void) { return 0; }
+static uint64_t m_s0(uint64_t *a) { if (a) *a = m_falso(); return 0; }
+static uint64_t m_s1(void *a, uint64_t *b) { (void)a; if (b) *b = m_falso(); return 0; }
+static uint64_t m_s2(void *a, void *b, uint64_t *c) { (void)a; (void)b; if (c) *c = m_falso(); return 0; }
+static uint64_t m_parado(void *a, uint32_t *b) { (void)a; if (b) *b = 2; return 0; }
+static uint64_t m_int0(void *a, uint32_t *b) { (void)a; if (b) *b = 0; return 0; }
+static void *mudo(const char *n) {
+    static const struct { const char *n; void *f; } T[] = { {"System_Create", m_s0}, {"System_GetLowLevelSystem", m_s1}, {"System_GetBank", m_s2}, {"System_GetEvent", m_s2}, {"System_GetBus", m_s2}, {"System_GetVCA", m_s2},
+        {"EventDescription_CreateInstance", m_s1}, {"EventInstance_GetParameter", m_s2}, {"EventInstance_GetParameterByIndex", m_s2}, {"EventInstance_GetPlaybackState", m_parado}, {"EventInstance_GetDescription", m_s1},
+        {"EventDescription_GetParameterCount", m_int0}, {"EventDescription_GetLength", m_int0} };
+    if (!strncmp(n, "FMOD_Studio_", 12)) for (unsigned i = 0; i < sizeof T / sizeof *T; i++) if (!strcmp(n + 12, T[i].n)) return T[i].f;
+    return (void *)m_cero;
+}
+void *os_dl_busca(void *m, const char *nombre) {
+    static int s = -1; if (s < 0) s = GetEnvironmentVariableA("CARRION_SINSONIDO", NULL, 0) > 0;
+    void *p = (void *)GetProcAddress((HMODULE)m, nombre);
+    return s && p && !strncmp(nombre, "FMOD_", 5) ? mudo(nombre) : p;
+}
 
 #if defined(X64_PTR64) && defined(X64_COMPRUEBA_PUNTEROS)
 #include <stdint.h>
