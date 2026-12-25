@@ -19,7 +19,8 @@ Port no oficial de **Carrion** para PlayStation Vita. Un programa de tu PC tradu
 | Modelo de IA | Uso |
 |---|---|
 | **Claude Opus 5.5** (Anthropic) | Modelo principal: traductor, código, depuración en la Vita y documentación |
-| **Claude Sonnet 5.5** (Anthropic) | Tareas concretas |
+| **Claude Opus 5.6** y **Claude Sonnet 5.6** (Anthropic) | Optimización, memoria, carga y documentación |
+| **Claude Sonnet 5.5** y **Claude Haiku 5.5** (Anthropic) | Tareas concretas |
 
 Herramienta: **Claude Code**.
 
@@ -98,7 +99,7 @@ Phobia Game Studio y Devolver Digital (el juego), VitaSDK, vitaGL y vitaShaRK (R
 
 ## English
 
-Unofficial PlayStation Vita port of **Carrion**. A PC program translates the game from **your own GOG copy** and builds a VPK for your console. It is not an emulator. All the code was written by AI (**Claude Opus 5.5** and **Claude Sonnet 5.5**, using Claude Code).
+Unofficial PlayStation Vita port of **Carrion**. A PC program translates the game from **your own GOG copy** and builds a VPK for your console. It is not an emulator. All the code was written by AI (mainly **Claude Opus 5.5**, plus **Opus 5.6**, **Sonnet 5.6**, **Sonnet 5.5** and **Haiku 5.5**, using Claude Code).
 
 **Version 0.1.0-alpha**: playable, with known issues and **no sound**.
 

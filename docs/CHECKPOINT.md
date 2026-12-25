@@ -464,7 +464,7 @@ En `work/livearea/` (fuera de git): `icono.png` (128×128, icon0), `portada_pres
   - Segmentos de 16 MiB en vez de 8 (`CARRION_GCSEG=16`, ya existe en la Vita): jungle 26 recolecciones, 1.849 M (-19 %), max 160 MiB; overworld 35, 2.671 M (-36 %), max 217 de 220 MiB. **DESCARTADO:** al comprobarlo, overworld se cierra por memoria con 16 (3 de 3; con 8 aguanta 2 de 2). La pasada de 217 MiB cupo por poco. Se queda en 8.
   - `GCgen0size` de 2 y 4 MiB (`CARRION_GEN0MIN`, solo PC): no cambia nada; lo que dispara la recoleccion es llenar el segmento.
   - No hacer las `Collect` que pide el juego (`CARRION_GC_CARGA`, 0 por defecto): -8 % la segunda, -14 % las tres en jungle, -9 % en overworld. Poco; no se recomienda (la basura se recogeria jugando).
-- **FMOD al iniciar** (2,8 s en la Vita): 388 M de instrucciones en buscar 487 funciones (`E4F50`), ~800.000 cada una. Sin mirar aun por que.
+- **FMOD al iniciar** (2,8 s en la Vita): 388 M de instrucciones en enlazar 487 funciones (`E4F50`), ~800.000 cada una. **Mirado el 25-12** (perfil del PC, `work/arnes_perfil10`): el juego crea cada delegado por nombre (`CreateDelegate` `3A7A70` ~103 M; `GetMethodImpl` `2A0250` ~237 M). Cada nombre es un fallo de la caché de reflexión de .NET, que recorre todos los métodos de la clase y descodifica cada registro de metadatos (`1EC830` ~191 M, de ellos `3D2E10` ~58 M): coste cuadrático. Reescribir esas dos funciones en C daría, **estimado**, menos de 1 s de un arranque de ~78 s: no se hace por ahora.
 - Lo demas del nivel en jungle: leer el JSON (`41F190`) 374 M; colocar objetos (`41F950`) 285 M, sobre todo `3FDE80`.
 - Las instrucciones no dan segundos: cada parte va a un ritmo distinto en la Vita. Los ahorros en segundos hay que medirlos alli.
 

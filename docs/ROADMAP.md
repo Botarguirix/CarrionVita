@@ -3,10 +3,12 @@
 Decisión del usuario (14-12-2026): **objetivo 30 fps bloqueados, recortando lo necesario**, tras ver en [FASE0.md](FASE0.md) que 60 no es alcanzable.
 Leyenda: ✅ visto en la Vita · 🖥️ solo en PC · ⬜ pendiente · ⚠️ estimación.
 
-## Dónde estamos (18-12-2026)
-- Jungle **se juega en la Vita** (.62, 444 MHz, sin sonido) a **21,0–21,3 fps**. Camino: 16,3 (17-12) → 19,6 (intrínsecos, fusiones, llamadas limpias, huecos) → ~20,0 (bases de estáticos en línea) → 21,0–21,3 (física de la criatura reescrita en C nativo).
-- Para 30 fps el fotograma tiene que bajar de ~47 a 33 ms. Reparto del hilo principal: ~19 % esperando al hilo de física (`449AB0` rejilla, `469060`), física de la criatura (era ~20 %, sin volver a medir tras reescribirla), GL ~7 % (fondo y geometría pesan poco), el resto repartido.
-- Estimación: con traductor y reescrituras, ~24–26 fps; los 30 casi seguro necesitarán los recortes autorizados.
+## Dónde estamos (25-12-2026)
+Consola: la **.75** (antes .62; en las reservas sigue siendo `62`). Detalle y medidas en [CHECKPOINT.md](CHECKPOINT.md).
+- ✅ Vita, r6, sin sonido y sin jugar: jungle carga en 78 s y va a ~29 fps; overworld carga en 95 s y va a 35–36 fps.
+- 🖥️ r7 y r8, **sin instalar**: no leen los bancos de sonido cuando está apagado y las casillas de colisión gastan menos memoria; con un bloque de 220 MiB cargan los 14 niveles probados, bunker incluido.
+- ⬜ Siguiente: instalar el r8, medir el arranque y probar bunker; jugar, pasar de nivel y guardar con la versión actual.
+- ⏸️ Sonido: falta la línea de kubridge en `ur0:tai/config.txt`; además bunker no cabría con él.
 
 ## Qué falta (resumen)
 | Lo puede hacer la IA | Solo el usuario | Abierto |
